@@ -1,0 +1,108 @@
+# Outlook Archive Export
+
+PowerShell scripts that export an Exchange Online archive mailbox (**Online Archive**) into
+**one PST file per year**, using only the classic Outlook that is already signed in. No admin
+rights, no app registration, no extra modules.
+
+Items are copied the way Outlook itself copies them (Extended MAPI `CopyMessages`), so messages,
+attachments, calendar series and their exceptions keep all their properties. The archive is only
+read: nothing in it is created, changed or deleted.
+
+## Scripts
+
+| Script | What it does |
+|---|---|
+| `ArchiveInventory.ps1` | Read-only check before an export: lists the stores of the Outlook profile, counts items and size per folder and per year, checks PST policies, free disk space, saving as `.msg` and (with `-TestPst`) creating a PST. |
+| `ArchiveExport.ps1` | The export: one PST per year, or several years in one PST. Resumable. |
+| `tools/ExportPilot.ps1` | Small pilot: copies one folder and a few recurring series into a test PST. Useful to check that Extended MAPI works in a new environment. |
+
+## Requirements
+
+- Windows with **classic Outlook** (Microsoft 365 Apps or Outlook 2016 or later) and a configured
+  mail profile. New Outlook does not support automation.
+- **Windows PowerShell 5.1** (built into Windows 10/11) or **PowerShell 7**. No modules are
+  needed; a small C# helper for Extended MAPI is compiled at run time with `Add-Type`.
+- PowerShell must have the **same bitness as Office** (normally 64-bit). The scripts check this.
+- Run PowerShell **as a normal user**, not as Administrator, while Outlook is open.
+- PST files must be allowed in your organization (`ArchiveInventory.ps1` shows the relevant
+  policies).
+
+If scripts are blocked on your computer:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+Get-ChildItem -Recurse *.ps1 | Unblock-File
+```
+
+## Quick start
+
+```powershell
+# 1. What is in the archive? (read-only)
+.\ArchiveInventory.ps1 -StoreName 'Online Archive - name@example.org'
+
+# 2. Plan: items and size per PST file, nothing is copied
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2012-2023 -PlanOnly
+
+# 3. Export: the small early years into one file, then one file per year
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year ..2015 -Combine
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2016-2023
+```
+
+The store name is shown in Outlook's folder pane and in the output of `ArchiveInventory.ps1`.
+If your profile contains several archives (shared mailboxes), give the full name of yours.
+
+## How the export works
+
+1. **Plan.** The archive's folder tree is read with `Folder.GetTable` (items are not opened;
+   about 5 minutes per 100,000 items). Each item gets its year:
+   - mail and other items: **sent date**; if it is missing or implausible (before 1990, or more
+     than a day after the received date) the received date, then the creation date;
+   - calendar items: **start date**; a **recurring series** goes into every year from its first
+     to its last occurrence (a series without an end: up to the current year). In a combined PST
+     a series is stored once.
+2. **Target.** `export\Archive_<year>.pst` (Unicode PST), opened in Outlook as
+   "Online Archive <year>", with the archive's folder structure.
+3. **Copy.** A separate Extended MAPI session on the same Outlook profile opens the archive
+   read-only and the PST for writing, and copies items in batches with
+   `IMAPIFolder::CopyMessages`.
+4. **Resume.** Before a folder is copied, the script reads which items are already in the PST
+   (by `PR_SEARCH_KEY`, which a copy keeps) and copies only the missing ones. If a run is
+   interrupted (Ctrl+C, network, sleep), **run the same command again**. The same way, a year
+   that is not complete in the archive yet can be topped up later.
+5. **Check.** `Archive_<year>.check.csv` compares the expected and the actual number of items
+   per folder. Logs are written to `export\logs`. At the end the PST files are closed in Outlook
+   (use `-KeepAttached` to keep them open).
+
+### Skipped folders
+
+Deleted Items, Junk Email, Sync Issues and Outbox (recognised by type, in any language) and
+system folders such as PersonMetadata, Conversation Action Settings or ExternalContacts. The list
+is `$SkipNames` at the top of `ArchiveExport.ps1`; more folders can be skipped with
+`-SkipFolder 'Name'` or `-SkipFolder '\Inbox\Some folder'`.
+
+### Year parameter
+
+| `-Year` | Result |
+|---|---|
+| `2015` | `Archive_2015.pst` |
+| `2013,2015` | `Archive_2013.pst`, `Archive_2015.pst` |
+| `2013-2016` | four files, one per year |
+| `2013-2016 -Combine` | `Archive_2013-2016.pst` |
+| `..2015 -Combine` | `Archive_upto2015.pst` (everything up to and including 2015) |
+
+Use the same `-Year` value when you resume, so the same file is used.
+
+## Notes
+
+- Keep the PST files on a **local disk**, not in a OneDrive folder.
+- The default PST size limit is 50 GB; the plan warns if a file would come close to it.
+- An archive usually receives items from the mailbox by a retention policy (for example, mail
+  older than 3 years). The most recent year in the archive is therefore incomplete; the export
+  warns about it, and the year can be exported again later to add the new items.
+- The primary mailbox is not supported yet. In Cached Exchange Mode Outlook only shows the
+  cached part of the mailbox to these scripts.
+- Mail is personal data. Treat the PST files accordingly.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

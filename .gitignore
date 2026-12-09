@@ -1,0 +1,16 @@
+# Output of the scripts: mail data, never commit
+*.pst
+*.ost
+*.msg
+export/
+pilot/
+ArchiveInventory_*/
+logs/
+*.log
+*.check.csv
+*.nokey.txt
+checks.txt
+
+# Local scratch
+*.tmp
+*.bak

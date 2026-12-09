@@ -1,0 +1,921 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Exports the Exchange Online archive (Online Archive) into one PST file per year, with the
+    same folder structure, copying items the way Outlook itself copies them.
+
+.DESCRIPTION
+    How it works:
+      1. Plan (classic Outlook, COM): the folder tree of the archive is read with Folder.GetTable,
+         items are not opened. Each item gets its year(s):
+           - mail and other items: sent date; if it is missing or implausible (before 1990 or more
+             than a day after the received date), the received date; then the creation date;
+           - calendar items: start date; a recurring series goes into every year from its first to
+             its last occurrence (a series without an end: up to the current year).
+         Deleted Items, Junk Email, Sync Issues, PersonMetadata and other system folders are
+         skipped (see $SkipNames below and -SkipFolder).
+      2. Target: <OutDir>\Archive_<year>.pst (Unicode), opened in Outlook as "Online Archive <year>",
+         with the archive's folder structure for the folders that have items of that year.
+      3. Copy (Extended MAPI, IMAPIFolder::CopyMessages, in a separate MAPI session on the same
+         Outlook profile): the archive is opened read-only; nothing in it is created, changed or
+         deleted. Items are copied in batches.
+      4. Resume: before copying a folder, the script reads which items are already in the PST
+         (by PR_SEARCH_KEY, which a copy keeps) and copies only the missing ones. An interrupted run
+         (Ctrl+C, network, sleep) is continued by running the same command again; a year that is not
+         complete in the archive yet (items still in the mailbox) can be topped up later the same way.
+      5. Check: items per folder in the PST are compared with the plan (Archive_<year>.check.csv).
+         Unless -KeepAttached is given, the PSTs are closed in Outlook at the end.
+
+.PARAMETER StoreName
+    Display name of the archive store, e.g. 'Online Archive - name@example.org' (must match exactly
+    one store; wildcards allowed).
+
+.PARAMETER Year
+    Year(s) to export: 2015, or 2013,2014, or 2013-2016, or ..2015 (everything up to and including
+    2015). Combinations are allowed. Each year goes into its own PST unless -Combine is given.
+
+.PARAMETER Combine
+    Put all requested years into one PST: Archive_<first>-<last>.pst, or Archive_upto<year>.pst
+    for ..<year>. A recurring series that falls into several of these years is copied once. Run
+    the same command again to continue or top up; use the same -Year value so the same file is used.
+
+.PARAMETER OutDir
+    Folder for the PST files and logs. Default: 'export' next to the script. Use a local folder,
+    not a OneDrive folder.
+
+.PARAMETER SkipFolder
+    Additional folders to skip: a folder name or a path from the root ('\Inbox\Spam'), wildcards
+    allowed. A skipped folder is skipped with its subfolders.
+
+.PARAMETER BatchSize
+    Items per CopyMessages call. Default: 100.
+
+.PARAMETER MaxRetries
+    Attempts per folder and year after errors (connection problems). Default: 3.
+
+.PARAMETER PlanOnly
+    Read the archive and show per year how many items and how much data would be exported, and
+    which folders are skipped; copy nothing.
+
+.PARAMETER KeepAttached
+    Leave the PST files open in Outlook at the end.
+
+.EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2012-2022 -PlanOnly
+.EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2013
+.EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2014-2016
+.EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year ..2015 -Combine
+    Everything up to and including 2015 in one file, Archive_upto2015.pst.
+
+.NOTES
+    Version 0.9.2. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
+    runs; if it is interrupted, run the same command again.
+
+    Requirements:
+      - Windows with classic Outlook (Microsoft 365 Apps / Outlook 2016 or later) and a configured
+        mail profile; New Outlook does not support automation.
+      - Windows PowerShell 5.1 (built into Windows 10/11) or PowerShell 7. No modules are needed:
+        the Extended MAPI helper is compiled at run time with Add-Type.
+      - PowerShell must have the same bitness as Office (normally 64-bit). Do not use
+        "Windows PowerShell (x86)" with 64-bit Office.
+      - No admin rights; the script works with the permissions of the signed-in Outlook user.
+      - If scripts are blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned, and for a
+        downloaded file: Unblock-File .\ArchiveExport.ps1
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$StoreName,
+    [Parameter(Mandatory = $true)][string[]]$Year,
+    [switch]$Combine,
+    [string]$OutDir,
+    [string[]]$SkipFolder = @(),
+    [ValidateRange(1, 1000)][int]$BatchSize = 100,
+    [ValidateRange(1, 20)][int]$MaxRetries = 3,
+    [switch]$PlanOnly,
+    [switch]$KeepAttached
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:Version = '0.9.2'
+# -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
+$script:CsvArgs = @{}
+if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
+$script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
+$script:LogFile = $null
+
+# Folders skipped by name (at any level, with their subfolders). Default folders (Deleted Items,
+# Junk Email, Sync Issues, Outbox) are also recognised by type, in any language.
+$SkipNames = @(
+    'Deleted Items', 'Junk Email', 'Sync Issues', 'Conflicts', 'Local Failures', 'Server Failures',
+    'Outbox', 'PersonMetadata', 'Conversation Action Settings', 'Quick Step Settings', 'RSS Feeds',
+    'Yammer Root', 'ExternalContacts', 'Social Activity Notifications', 'Recipient Cache',
+    'Companies', 'Organizational Contacts', 'GAL Contacts', 'Recoverable Items'
+)
+
+# MAPI properties read through Folder.GetTable (date values in UTC)
+$A = '{00062002-0000-0000-C000-000000000046}'   # PSETID_Appointment
+$script:Tag = [ordered]@{
+    Id        = 'http://schemas.microsoft.com/mapi/proptag/0x66700102'   # PR_LONGTERM_ENTRYID_FROM_TABLE
+    Key       = 'http://schemas.microsoft.com/mapi/proptag/0x300B0102'   # PR_SEARCH_KEY (kept by a copy)
+    Class     = 'http://schemas.microsoft.com/mapi/proptag/0x001A001F'   # PR_MESSAGE_CLASS
+    Size      = 'http://schemas.microsoft.com/mapi/proptag/0x0E080003'   # PR_MESSAGE_SIZE
+    Sent      = 'http://schemas.microsoft.com/mapi/proptag/0x00390040'   # PR_CLIENT_SUBMIT_TIME
+    Received  = 'http://schemas.microsoft.com/mapi/proptag/0x0E060040'   # PR_MESSAGE_DELIVERY_TIME
+    Created   = 'http://schemas.microsoft.com/mapi/proptag/0x30070040'   # PR_CREATION_TIME
+    Start     = 'http://schemas.microsoft.com/mapi/proptag/0x00600040'   # PR_START_DATE
+    Recurring = "http://schemas.microsoft.com/mapi/id/$A/0x8223000B"     # PidLidRecurring
+    ClipStart = "http://schemas.microsoft.com/mapi/id/$A/0x82350040"     # PidLidClipStart (first occurrence)
+    ClipEnd   = "http://schemas.microsoft.com/mapi/id/$A/0x82360040"     # PidLidClipEnd (last occurrence)
+}
+$script:FolderTypeForAdd = @{ 0 = 6; 1 = 9; 2 = 10; 3 = 13; 4 = 11; 5 = 12 }   # DefaultItemType -> OlDefaultFolders for Folders.Add
+$script:ItemTypeNames = @{ 0 = 'Mail'; 1 = 'Calendar'; 2 = 'Contacts'; 3 = 'Tasks'; 4 = 'Journal'; 5 = 'Notes' }
+
+$mapiSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace ArchiveExport
+{
+    public class MapiException : Exception
+    {
+        public MapiException(string message, int hr) : base(message) { HResult = hr; }
+    }
+
+    public sealed class MapiSession : IDisposable
+    {
+        [DllImport("mapi32.dll")] static extern int MAPIInitialize(IntPtr lpMapiInit);
+        [DllImport("mapi32.dll")] static extern void MAPIUninitialize();
+        [DllImport("mapi32.dll", CharSet = CharSet.Ansi)]
+        static extern int MAPILogonEx(UIntPtr ulUIParam, string lpszProfileName, string lpszPassword, uint flFlags, out IntPtr lppSession);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint ReleaseFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int OpenMsgStoreFn(IntPtr self, UIntPtr ui, uint cb, IntPtr eid, IntPtr iid, uint flags, out IntPtr store);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int LogoffFn(IntPtr self, UIntPtr ui, uint flags, uint reserved);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int OpenEntryFn(IntPtr self, uint cb, IntPtr eid, IntPtr iid, uint flags, out uint objType, out IntPtr unk);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CopyMessagesFn(IntPtr self, IntPtr list, IntPtr iid, IntPtr dest, UIntPtr ui, IntPtr progress, uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetContentsTableFn(IntPtr self, uint flags, out IntPtr table);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetRowCountFn(IntPtr self, uint flags, out uint count);
+
+        const uint MAPI_NEW_SESSION = 0x2, MAPI_EXTENDED = 0x20, MAPI_USE_DEFAULT = 0x40, MAPI_NO_MAIL = 0x8000;
+        const uint MDB_NO_DIALOG = 0x1, MDB_WRITE = 0x4, MAPI_BEST_ACCESS = 0x10, MDB_NO_MAIL = 0x80;
+        const uint MAPI_MODIFY = 0x1, MAPI_FOLDER = 3;
+        public const int MAPI_W_PARTIAL_COMPLETION = 0x00040680;
+
+        // slots: IMAPISession 5 OpenMsgStore, 17 Logoff; IMsgStore 17 OpenEntry;
+        // IMAPIContainer 14 GetContentsTable; IMAPIFolder 20 CopyMessages; IMAPITable 9 GetRowCount
+        IntPtr session = IntPtr.Zero;
+        bool initialized = false;
+        readonly List<IntPtr> objects = new List<IntPtr>();
+
+        static T Fn<T>(IntPtr obj, int slot) where T : class
+        {
+            IntPtr vtbl = Marshal.ReadIntPtr(obj);
+            IntPtr p = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(p, typeof(T));
+        }
+
+        static void Check(int hr, string what)
+        {
+            if (hr < 0) throw new MapiException(string.Format("{0} failed: 0x{1:X8}", what, hr), hr);
+        }
+
+        static void Release(IntPtr obj)
+        {
+            if (obj != IntPtr.Zero) { try { Fn<ReleaseFn>(obj, 2)(obj); } catch { } }
+        }
+
+        public static MapiSession Logon(string profile)
+        {
+            var s = new MapiSession();
+            IntPtr init = Marshal.AllocHGlobal(8);
+            try
+            {
+                Marshal.WriteInt32(init, 0, 0);   // MAPI_INIT_VERSION
+                Marshal.WriteInt32(init, 4, 1);   // MAPI_MULTITHREAD_NOTIFICATIONS
+                Check(MAPIInitialize(init), "MAPIInitialize");
+            }
+            finally { Marshal.FreeHGlobal(init); }
+            s.initialized = true;
+            uint flags = MAPI_EXTENDED | MAPI_NEW_SESSION | MAPI_NO_MAIL;
+            if (string.IsNullOrEmpty(profile)) { flags |= MAPI_USE_DEFAULT; profile = null; }
+            IntPtr ses;
+            int hr = MAPILogonEx(UIntPtr.Zero, profile, null, flags, out ses);
+            if (hr < 0) { s.Dispose(); Check(hr, "MAPILogonEx"); }
+            s.session = ses;
+            return s;
+        }
+
+        public IntPtr OpenStore(byte[] storeEntryId, bool write)
+        {
+            uint flags = MDB_NO_DIALOG | MDB_NO_MAIL | (write ? (MDB_WRITE | MAPI_BEST_ACCESS) : 0);
+            IntPtr eid = Marshal.AllocHGlobal(storeEntryId.Length);
+            try
+            {
+                Marshal.Copy(storeEntryId, 0, eid, storeEntryId.Length);
+                IntPtr store;
+                Check(Fn<OpenMsgStoreFn>(session, 5)(session, UIntPtr.Zero, (uint)storeEntryId.Length, eid, IntPtr.Zero, flags, out store), "OpenMsgStore");
+                objects.Add(store);
+                return store;
+            }
+            finally { Marshal.FreeHGlobal(eid); }
+        }
+
+        public IntPtr OpenFolder(IntPtr store, byte[] folderEntryId, bool write)
+        {
+            IntPtr eid = Marshal.AllocHGlobal(folderEntryId.Length);
+            try
+            {
+                Marshal.Copy(folderEntryId, 0, eid, folderEntryId.Length);
+                uint objType; IntPtr unk;
+                Check(Fn<OpenEntryFn>(store, 17)(store, (uint)folderEntryId.Length, eid, IntPtr.Zero, write ? MAPI_MODIFY : 0, out objType, out unk), "OpenEntry (folder)");
+                objects.Add(unk);
+                if (objType != MAPI_FOLDER) throw new MapiException("OpenEntry returned an object that is not a folder (type " + objType + ")", -2147467262);
+                return unk;
+            }
+            finally { Marshal.FreeHGlobal(eid); }
+        }
+
+        // Copies the messages (EntryIDs) from one folder to another. Returns 0, or
+        // MAPI_W_PARTIAL_COMPLETION if some messages could not be copied.
+        public int CopyMessages(IntPtr source, IntPtr destination, byte[][] entryIds)
+        {
+            int n = entryIds.Length, ps = IntPtr.Size;
+            if (n == 0) return 0;
+            var buffers = new List<IntPtr>();
+            IntPtr bins = Marshal.AllocHGlobal(n * 2 * ps);   // SBinary[] { ULONG cb; LPBYTE lpb }
+            IntPtr list = Marshal.AllocHGlobal(2 * ps);       // ENTRYLIST { ULONG cValues; SBinary* lpbin }
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    IntPtr b = Marshal.AllocHGlobal(entryIds[i].Length);
+                    buffers.Add(b);
+                    Marshal.Copy(entryIds[i], 0, b, entryIds[i].Length);
+                    Marshal.WriteInt32(bins, i * 2 * ps, entryIds[i].Length);
+                    Marshal.WriteIntPtr(bins, i * 2 * ps + ps, b);
+                }
+                Marshal.WriteInt32(list, 0, n);
+                Marshal.WriteIntPtr(list, ps, bins);
+                int hr = Fn<CopyMessagesFn>(source, 20)(source, list, IntPtr.Zero, destination, UIntPtr.Zero, IntPtr.Zero, 0);
+                Check(hr, "CopyMessages");
+                return hr;
+            }
+            finally
+            {
+                foreach (IntPtr b in buffers) Marshal.FreeHGlobal(b);
+                Marshal.FreeHGlobal(bins);
+                Marshal.FreeHGlobal(list);
+            }
+        }
+
+        public uint CountItems(IntPtr folder)
+        {
+            IntPtr table;
+            Check(Fn<GetContentsTableFn>(folder, 14)(folder, 0, out table), "GetContentsTable");
+            try
+            {
+                uint count;
+                Check(Fn<GetRowCountFn>(table, 9)(table, 0, out count), "GetRowCount");
+                return count;
+            }
+            finally { Release(table); }
+        }
+
+        public void Dispose()
+        {
+            for (int i = objects.Count - 1; i >= 0; i--) Release(objects[i]);
+            objects.Clear();
+            if (session != IntPtr.Zero)
+            {
+                try { Fn<LogoffFn>(session, 17)(session, UIntPtr.Zero, 0, 0); } catch { }
+                Release(session);
+                session = IntPtr.Zero;
+            }
+            if (initialized) { try { MAPIUninitialize(); } catch { } initialized = false; }
+        }
+    }
+}
+'@
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+function Write-Log {
+    param([string]$Message, [ValidateSet('INFO', 'OK', 'WARN', 'FAIL', 'STEP')][string]$Level = 'INFO', [switch]$FileOnly)
+    $line = '[{0,-4}] {1}' -f $Level, $Message
+    if (-not $FileOnly) {
+        $color = switch ($Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'FAIL' { 'Red' } 'STEP' { 'Cyan' } default { 'Gray' } }
+        Write-Host $line -ForegroundColor $color
+    }
+    if ($script:LogFile) {
+        try { Add-Content -LiteralPath $script:LogFile -Value ('{0} {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $script:Inv), $line) -Encoding UTF8 } catch { }
+    }
+}
+
+function Clear-ComObject {
+    param($Object)
+    if ($null -ne $Object -and [System.Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Object) } catch { }
+    }
+}
+
+function ConvertFrom-Hex {
+    param([string]$Hex)
+    $bytes = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+    return , $bytes
+}
+
+function ConvertTo-HexString {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return '' }
+    if ($Value -is [byte[]]) { return [System.BitConverter]::ToString($Value).Replace('-', '') }
+    return ([string]$Value).ToUpperInvariant()
+}
+
+function ConvertFrom-TableDate {
+    # Table values of PT_SYSTIME properties are UTC; 4501-01-01 (and later) means "no date".
+    param($Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return $null }
+    try { $d = [datetime]$Value } catch { return $null }
+    if ($d.Year -lt 1980 -or $d.Year -ge 4500) { return $null }
+    return [datetime]::SpecifyKind($d, [System.DateTimeKind]::Utc).ToLocalTime()
+}
+
+function Get-ShortHash {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try { return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($Text))).Replace('-', '').Substring(0, 20) }
+    finally { $sha.Dispose() }
+}
+
+function Format-Size {
+    param([double]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    return ('{0:N0} KB' -f ($Bytes / 1KB))
+}
+
+function Get-InnerException {
+    param($ErrorRecord)
+    $ex = $ErrorRecord.Exception
+    while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    return $ex
+}
+
+function Get-MapiHint {
+    param([int]$HResult)
+    switch ($HResult) {
+        -2147221231 { 'MAPI_E_LOGON_FAILED: the profile could not be opened in a second MAPI session.' }
+        -2147221233 { 'MAPI_E_NOT_FOUND.' }
+        -2147221239 { 'MAPI_E_NO_ACCESS.' }
+        -2147221219 { 'MAPI_E_FAILONEPROVIDER: Exchange or the PST provider failed to start.' }
+        -2147221227 { 'MAPI_E_NETWORK_ERROR: connection to Exchange lost.' }
+        -2147221225 { 'MAPI_E_END_OF_SESSION: the MAPI session was closed.' }
+        -2147221246 { 'MAPI_E_NOT_ENOUGH_DISK.' }
+        -2147221164 { 'Class not registered: Outlook is probably not the default mail program, or Office bitness differs from PowerShell.' }
+        default { '' }
+    }
+}
+
+function Expand-Years {
+    param([string[]]$Spec)
+    $set = New-Object 'System.Collections.Generic.SortedSet[int]'
+    $script:OpenStart = $false
+    foreach ($s in $Spec) {
+        foreach ($p in ([string]$s).Split(',')) {
+            $t = $p.Trim()
+            if (-not $t) { continue }
+            if ($t -match '^\.\.\s*(\d{4})$') {
+                $script:OpenStart = $true
+                foreach ($y in 1980..([int]$Matches[1])) { [void]$set.Add($y) }
+            } elseif ($t -match '^(\d{4})\s*-\s*(\d{4})$') {
+                $a = [int]$Matches[1]; $b = [int]$Matches[2]
+                if ($b -lt $a) { throw ("-Year '{0}': the range ends before it starts." -f $t) }
+                foreach ($y in $a..$b) { [void]$set.Add($y) }
+            } elseif ($t -match '^\d{4}$') { [void]$set.Add([int]$t) }
+            else { throw ("-Year '{0}' is not valid (use 2015, 2013,2014, 2013-2016 or ..2015)." -f $t) }
+        }
+    }
+    foreach ($y in $set) { if ($y -lt 1980 -or $y -gt (Get-Date).Year) { throw ("-Year {0} is outside 1980..{1}." -f $y, (Get-Date).Year) } }
+    return @($set)
+}
+
+function Get-Targets {
+    # One target PST per year, or one for all years with -Combine.
+    param([int[]]$Years)
+    if ($Combine) {
+        $first = $Years[0]; $last = $Years[$Years.Count - 1]
+        $label = if ($script:OpenStart) { 'upto{0}' -f $last }
+        elseif ($first -eq $last) { [string]$first }
+        elseif (($last - $first + 1) -eq $Years.Count) { '{0}-{1}' -f $first, $last }
+        else { $Years -join '_' }
+        $set = @{}; foreach ($y in $Years) { $set[$y] = $true }
+        return @([pscustomobject]@{ Label = $label; Years = $set; MaxYear = $last })
+    }
+    return @(foreach ($y in $Years) { [pscustomobject]@{ Label = [string]$y; Years = @{ $y = $true }; MaxYear = $y } })
+}
+
+function Select-TargetItems {
+    # Items with at least one year of the target (each item once, also a series spanning several years).
+    param($Items, [hashtable]$Set)
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $Items) { foreach ($y in $it.Years) { if ($Set.ContainsKey($y)) { $out.Add($it); break } } }
+    return , $out.ToArray()
+}
+
+function Test-Bitness {
+    $platform = $null
+    foreach ($p in @(
+            @('HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration', 'Platform'),
+            @('HKLM:\SOFTWARE\Microsoft\Office\16.0\Outlook', 'Bitness'),
+            @('HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Outlook', 'Bitness'))) {
+        try { $v = [string](Get-ItemProperty -LiteralPath $p[0] -ErrorAction Stop).($p[1]); if ($v) { $platform = $v; break } } catch { }
+    }
+    $psX64 = [Environment]::Is64BitProcess
+    if ($null -ne $platform -and (($platform -match '64') -ne $psX64)) {
+        throw ('Office is {0} but this PowerShell is {1}-bit. Extended MAPI needs the same bitness.' -f $platform, $(if ($psX64) { 64 } else { 32 }))
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Outlook (COM)
+# ---------------------------------------------------------------------------
+function Connect-Outlook {
+    Write-Log 'Connecting to Outlook ...' 'STEP'
+    try { $app = New-Object -ComObject Outlook.Application }
+    catch {
+        if ($_.Exception.Message -match '80080005') { throw 'Outlook could not be reached (0x80080005): start PowerShell normally, not as Administrator.' }
+        if ($_.Exception.Message -match '80040154') { throw 'Outlook COM is not available (0x80040154): classic Outlook is needed.' }
+        throw
+    }
+    $ns = $app.GetNamespace('MAPI')
+    try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
+    Write-Log ('Outlook {0}, profile "{1}".' -f $app.Version, $ns.CurrentProfileName) 'OK'
+    return @{ App = $app; Ns = $ns }
+}
+
+function Get-SourceStore {
+    param($Ns)
+    $found = @()
+    foreach ($s in $Ns.Stores) { if ([string]$s.DisplayName -like $StoreName) { $found += $s } else { Clear-ComObject $s } }
+    if ($found.Count -ne 1) { throw ("-StoreName '{0}' matches {1} stores; it must match exactly one." -f $StoreName, $found.Count) }
+    return $found[0]
+}
+
+function Get-DefaultSkipIds {
+    # EntryIDs of default folders that are always skipped, recognised by type (any language).
+    param($Store)
+    $ids = @{}
+    foreach ($t in @(3, 4, 20, 23)) {   # Deleted Items, Outbox, Sync Issues, Junk Email
+        $f = $null
+        try { $f = $Store.GetDefaultFolder($t); $ids[[string]$f.EntryID] = $true } catch { } finally { Clear-ComObject $f }
+    }
+    return $ids
+}
+
+function Test-SkipFolder {
+    param([string]$Path, [string]$Name, [string]$EntryId, [hashtable]$DefaultIds)
+    if ($DefaultIds.ContainsKey($EntryId)) { return $true }
+    foreach ($n in $SkipNames) { if ($Name -ieq $n) { return $true } }
+    foreach ($m in $SkipFolder) {
+        if ($m.StartsWith('\')) { if ($Path -like $m) { return $true } }
+        elseif ($Name -like $m) { return $true }
+    }
+    return $false
+}
+
+function Add-TableColumns {
+    param($Table)
+    $Table.Columns.RemoveAll()
+    $map = @{}; $i = 0
+    foreach ($name in $script:Tag.Keys) {
+        try { [void]$Table.Columns.Add($script:Tag[$name]); $map[$name] = $i; $i++ }
+        catch {
+            if (-not $script:ColumnWarned.ContainsKey($name)) {
+                $script:ColumnWarned[$name] = $true
+                Write-Log ('Column {0} cannot be read through a table: {1}' -f $name, $_.Exception.Message) 'WARN'
+            }
+        }
+    }
+    if (-not $map.ContainsKey('Id')) { throw 'The long-term EntryID column (PR_LONGTERM_ENTRYID_FROM_TABLE) cannot be read.' }
+    return $map
+}
+
+function Get-ItemYears {
+    # Returns the year(s) of one item as int[] (empty if no date is known).
+    param([hashtable]$Map, [object[]]$Values, [int]$CurrentYear)
+    $get = { param($n) if ($Map.ContainsKey($n)) { $Values[$Map[$n]] } else { $null } }
+    $cls = [string](& $get 'Class')
+    $created = ConvertFrom-TableDate (& $get 'Created')
+    if ($cls -like 'IPM.Appointment*') {
+        $rec = & $get 'Recurring'
+        if ($null -ne $rec -and $rec -isnot [System.DBNull] -and [bool]$rec) {
+            $first = ConvertFrom-TableDate (& $get 'ClipStart')
+            if ($null -eq $first) { $first = ConvertFrom-TableDate (& $get 'Start') }
+            if ($null -ne $first) {
+                $last = ConvertFrom-TableDate (& $get 'ClipEnd')
+                $lastYear = if ($null -ne $last) { $last.Year } else { $CurrentYear }
+                if ($lastYear -lt $first.Year) { $lastYear = $first.Year }
+                return [pscustomobject]@{ Years = [int[]]($first.Year..$lastYear); Date = $first; Mail = $false }
+            }
+        }
+        $d = ConvertFrom-TableDate (& $get 'Start')
+        if ($null -eq $d) { $d = $created }
+        if ($null -eq $d) { return [pscustomobject]@{ Years = [int[]]@(); Date = $null; Mail = $false } }
+        return [pscustomobject]@{ Years = [int[]]@($d.Year); Date = $d; Mail = $false }
+    }
+    $sent = ConvertFrom-TableDate (& $get 'Sent')
+    $recv = ConvertFrom-TableDate (& $get 'Received')
+    $d = $sent
+    if ($null -ne $d -and ($d.Year -lt 1990 -or ($null -ne $recv -and $d -gt $recv.AddDays(1)))) { $d = $recv }
+    if ($null -eq $d) { $d = $recv }
+    if ($null -eq $d) { $d = $created }
+    $isMail = $cls -like 'IPM.Note*'
+    if ($null -eq $d) { return [pscustomobject]@{ Years = [int[]]@(); Date = $null; Mail = $isMail } }
+    return [pscustomobject]@{ Years = [int[]]@($d.Year); Date = $d; Mail = $isMail }
+}
+
+function Read-SourcePlan {
+    # Walks the archive and returns the folders with their items of the requested years.
+    param($Store, [int[]]$Years)
+    $script:ColumnWarned = @{}
+    $defaultIds = Get-DefaultSkipIds -Store $Store
+    $result = [pscustomobject]@{
+        Folders = New-Object System.Collections.Generic.List[object]
+        Skipped = New-Object System.Collections.Generic.List[object]
+        NoDate = 0; LatestMail = $null; Scanned = 0
+    }
+    $yearSet = @{}; foreach ($y in $Years) { $yearSet[$y] = $true }
+    $currentYear = (Get-Date).Year
+    $root = $Store.GetRootFolder()
+    $stack = New-Object System.Collections.Stack
+    $stack.Push(@($root, '\'))
+    while ($stack.Count -gt 0) {
+        $entry = $stack.Pop()
+        $folder = $entry[0]; $path = $entry[1]
+        try {
+            $name = [string]$folder.Name
+            $entryId = [string]$folder.EntryID
+            if ($path -ne '\' -and (Test-SkipFolder -Path $path -Name $name -EntryId $entryId -DefaultIds $defaultIds)) {
+                $n = 0; $its = $null; try { $its = $folder.Items; $n = [int]$its.Count } catch { } finally { Clear-ComObject $its }
+                $result.Skipped.Add([pscustomobject]@{ Folder = $path; Items = $n })
+                continue   # subfolders are skipped too
+            }
+            $type = 0; try { $type = [int]$folder.DefaultItemType } catch { }
+            $items = New-Object System.Collections.Generic.List[object]
+            Write-Progress -Activity 'Reading the archive' -Status $path
+            $table = $null
+            try { $table = $folder.GetTable() }
+            catch {
+                Write-Log ('{0}: the folder could not be read ({1}); it is NOT exported.' -f $path, $_.Exception.Message) 'WARN'
+                $result.Skipped.Add([pscustomobject]@{ Folder = ($path + ' (read error)'); Items = -1 })
+            }
+            if ($null -ne $table) { try {
+                $map = Add-TableColumns $table
+                while (-not $table.EndOfTable) {
+                    $row = $table.GetNextRow()
+                    try { $v = $row.GetValues() } finally { Clear-ComObject $row }
+                    $result.Scanned++
+                    $info = Get-ItemYears -Map $map -Values $v -CurrentYear $currentYear
+                    if ($info.Years.Count -eq 0) { $result.NoDate++; continue }
+                    if ($info.Mail -and ($null -eq $result.LatestMail -or $info.Date -gt $result.LatestMail)) { $result.LatestMail = $info.Date }
+                    $mine = [int[]]@($info.Years | Where-Object { $yearSet.ContainsKey($_) })
+                    if ($mine.Count -eq 0) { continue }
+                    $size = [long]0
+                    if ($map.ContainsKey('Size')) { $raw = $v[$map['Size']]; if ($null -ne $raw -and $raw -isnot [System.DBNull]) { try { $size = [long]$raw } catch { } } }
+                    $key = if ($map.ContainsKey('Key')) { ConvertTo-HexString $v[$map['Key']] } else { '' }
+                    $items.Add([pscustomobject]@{ Id = (ConvertTo-HexString $v[$map['Id']]); Key = $key; Years = $mine; Size = $size })
+                    if ($result.Scanned % 1000 -eq 0) { Write-Progress -Activity 'Reading the archive' -Status ('{0}: {1} items scanned in total' -f $path, $result.Scanned) }
+                }
+            } finally { Clear-ComObject $table } }
+            $result.Folders.Add([pscustomobject]@{ Path = $path; Name = $name; EntryId = $entryId; Type = $type; Items = $items })
+            $subs = $folder.Folders
+            try {
+                $children = @(foreach ($sub in $subs) { $sub })
+                [array]::Reverse($children)
+                foreach ($sub in $children) {
+                    $child = if ($path -eq '\') { '\' + $sub.Name } else { $path + '\' + $sub.Name }
+                    $stack.Push(@($sub, $child))
+                }
+            } finally { Clear-ComObject $subs }
+        } finally { Clear-ComObject $folder }
+    }
+    Write-Progress -Activity 'Reading the archive' -Completed
+    return $result
+}
+
+# ---------------------------------------------------------------------------
+# Year PST files (Outlook COM)
+# ---------------------------------------------------------------------------
+function Open-TargetPst {
+    # Opens <OutDir>\Archive_<label>.pst in Outlook (creating it as Unicode PST if needed).
+    param($Ns, $Target)
+    $path = Join-Path $OutDir ('Archive_{0}.pst' -f $Target.Label)
+    $store = Find-StoreByPath -Ns $Ns -Path $path
+    if ($null -eq $store) {
+        $Ns.AddStoreEx($path, 2)   # 2 = olStoreUnicode
+        $store = Find-StoreByPath -Ns $Ns -Path $path
+        if ($null -eq $store) { throw ('{0} did not appear in the Outlook profile.' -f $path) }
+    }
+    $root = $store.GetRootFolder()
+    try { $label = 'Online Archive {0}' -f $Target.Label; if ([string]$root.Name -ne $label) { $root.Name = $label } } finally { Clear-ComObject $root }
+    return [pscustomobject]@{ Label = $Target.Label; Path = $path; StoreId = [string]$store.StoreID; Store = $store; Folders = @{} }
+}
+
+function Find-StoreByPath {
+    param($Ns, [string]$Path)
+    $hit = $null
+    foreach ($s in $Ns.Stores) {
+        $fp = ''; try { $fp = [string]$s.FilePath } catch { }
+        if ($null -eq $hit -and $fp -and $fp -ieq $Path) { $hit = $s } else { Clear-ComObject $s }
+    }
+    return $hit
+}
+
+function Get-PstFolder {
+    # Returns the EntryID of the PST folder for a source path, creating missing folders.
+    param($Pst, [string]$Path, [hashtable]$TypeByPath)
+    if ($Pst.Folders.ContainsKey($Path)) { return $Pst.Folders[$Path] }
+    $current = $Pst.Store.GetRootFolder()
+    $sofar = ''
+    foreach ($part in @($Path.Trim('\').Split('\') | Where-Object { $_ })) {
+        $sofar = $sofar + '\' + $part
+        $folders = $current.Folders
+        $next = $null
+        try { $next = $folders.Item($part) } catch { $next = $null }
+        if ($null -eq $next) {
+            $t = 0; if ($TypeByPath.ContainsKey($sofar)) { $t = $TypeByPath[$sofar] }
+            $olType = if ($script:FolderTypeForAdd.ContainsKey($t)) { $script:FolderTypeForAdd[$t] } else { 6 }
+            $next = $folders.Add($part, $olType)
+        }
+        Clear-ComObject $folders
+        Clear-ComObject $current
+        $current = $next
+    }
+    $id = [string]$current.EntryID
+    Clear-ComObject $current
+    $Pst.Folders[$Path] = $id
+    return $id
+}
+
+function Get-PstKeys {
+    # Search keys of the items already in a PST folder: key -> count.
+    param($Ns, [string]$FolderId, [string]$StoreId)
+    $map = @{}
+    $f = $Ns.GetFolderFromID($FolderId, $StoreId)
+    try {
+        $table = $f.GetTable()
+        try {
+            $table.Columns.RemoveAll()
+            [void]$table.Columns.Add($script:Tag['Key'])
+            while (-not $table.EndOfTable) {
+                $row = $table.GetNextRow()
+                try { $k = ConvertTo-HexString ($row.GetValues()[0]) } finally { Clear-ComObject $row }
+                if ($k) { if ($map.ContainsKey($k)) { $map[$k]++ } else { $map[$k] = 1 } }
+            }
+        } finally { Clear-ComObject $table }
+    } finally { Clear-ComObject $f }
+    return $map
+}
+
+# ---------------------------------------------------------------------------
+# MAPI copy
+# ---------------------------------------------------------------------------
+function Reset-Mapi {
+    if ($null -ne $script:Mapi) { try { $script:Mapi.Dispose() } catch { } }
+    $script:Mapi = $null
+    $script:MapiStores = @{}
+    $script:MapiFolders = @{}
+    $script:Mapi = [ArchiveExport.MapiSession]::Logon($script:ProfileName)
+}
+
+function Get-MapiFolder {
+    param([string]$StoreId, [string]$FolderId, [bool]$Write)
+    if ($script:MapiFolders.ContainsKey($FolderId)) { return $script:MapiFolders[$FolderId] }
+    if (-not $script:MapiStores.ContainsKey($StoreId)) { $script:MapiStores[$StoreId] = $script:Mapi.OpenStore((ConvertFrom-Hex $StoreId), $Write) }
+    $f = $script:Mapi.OpenFolder($script:MapiStores[$StoreId], (ConvertFrom-Hex $FolderId), $Write)
+    $script:MapiFolders[$FolderId] = $f
+    return $f
+}
+
+function Get-MissingItems {
+    # Items of the plan that are not in the PST folder yet (by search key; items without a search key
+    # by the journal of copied EntryIDs).
+    param([object[]]$Items, [hashtable]$PstKeys, [hashtable]$Journal, [hashtable]$Done)
+    $left = @{}; foreach ($k in $PstKeys.Keys) { $left[$k] = $PstKeys[$k] }
+    $missing = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $Items) {
+        if ($Done.ContainsKey($it.Id)) {
+            # copied completely in this run; also consume its search key
+            if ($it.Key -and $left.ContainsKey($it.Key) -and $left[$it.Key] -gt 0) { $left[$it.Key]-- }
+        } elseif ($it.Key) {
+            if ($left.ContainsKey($it.Key) -and $left[$it.Key] -gt 0) { $left[$it.Key]-- } else { $missing.Add($it) }
+        } elseif (-not $Journal.ContainsKey((Get-ShortHash $it.Id))) { $missing.Add($it) }
+    }
+    return , $missing.ToArray()
+}
+
+function Copy-FolderYear {
+    # Copies the items of one source folder and one year into the year PST; returns the number of
+    # items still missing afterwards.
+    param($Ns, $Folder, [object[]]$Items, $Pst, [hashtable]$TypeByPath, [hashtable]$Journal, [string]$JournalFile, [hashtable]$Counter)
+    $dstId = Get-PstFolder -Pst $Pst -Path $Folder.Path -TypeByPath $TypeByPath
+    # Items of batches that were copied completely in this run. What is already in the PST is read
+    # through Outlook, which may show the newest items of our own MAPI session with a delay; this
+    # set prevents copying them twice on a retry.
+    $done = @{}
+    $attempt = 0
+    while ($true) {
+        $keys = Get-PstKeys -Ns $Ns -FolderId $dstId -StoreId $Pst.StoreId
+        $todo = Get-MissingItems -Items $Items -PstKeys $keys -Journal $Journal -Done $done
+        if ($todo.Count -eq 0) { return 0 }
+        if ($attempt -ge $MaxRetries) {
+            Write-Log ('{0} {1}: {2} item(s) could not be copied after {3} attempts.' -f $Pst.Label, $Folder.Path, $todo.Count, $MaxRetries) 'WARN'
+            return $todo.Count
+        }
+        $attempt++
+        if ($attempt -gt 1) { Write-Log ('{0} {1}: attempt {2}, {3} item(s) left.' -f $Pst.Label, $Folder.Path, $attempt, $todo.Count) 'INFO' }
+        $hadPartial = $false
+        try {
+            $src = Get-MapiFolder -StoreId $script:SourceStoreId -FolderId $Folder.EntryId -Write $false
+            $dst = Get-MapiFolder -StoreId $Pst.StoreId -FolderId $dstId -Write $true
+            # Items with a search key first, then those without (journaled batch by batch).
+            $groups = @(@($todo | Where-Object { $_.Key }), @($todo | Where-Object { -not $_.Key }))
+            for ($g = 0; $g -lt 2; $g++) {
+                $list = $groups[$g]
+                for ($i = 0; $i -lt $list.Count; $i += $BatchSize) {
+                    $chunk = @($list[$i..([Math]::Min($i + $BatchSize, $list.Count) - 1)])
+                    $bin = New-Object 'byte[][]' $chunk.Count
+                    for ($j = 0; $j -lt $chunk.Count; $j++) { $bin[$j] = ConvertFrom-Hex $chunk[$j].Id }
+                    $hr = $script:Mapi.CopyMessages($src, $dst, $bin)
+                    if ($hr -ne 0) { $hadPartial = $true; Write-Log ('{0} {1}: a batch reported partial completion (0x{2:X8}); missing items are retried.' -f $Pst.Label, $Folder.Path, $hr) 'WARN' -FileOnly }
+                    else { foreach ($c in $chunk) { $done[$c.Id] = $true } }
+                    if ($g -eq 1) {
+                        $lines = @($chunk | ForEach-Object { $h = Get-ShortHash $_.Id; $Journal[$h] = $true; $h })
+                        Add-Content -LiteralPath $JournalFile -Value $lines -Encoding ASCII
+                    }
+                    $Counter.Done += $chunk.Count
+                    $Counter.Bytes += ($chunk | Measure-Object Size -Sum).Sum
+                    $elapsed = $Counter.Watch.Elapsed.TotalSeconds
+                    $rate = if ($elapsed -gt 0) { $Counter.Done / $elapsed } else { 0 }
+                    $eta = if ($rate -gt 0) { [TimeSpan]::FromSeconds(($Counter.Total - $Counter.Done) / $rate) } else { [TimeSpan]::Zero }
+                    Write-Progress -Activity ('Copying {0} to Archive_{1}.pst' -f $Folder.Path, $Pst.Label) `
+                        -Status ('{0} of {1} item(s), {2}, {3:N1} items/s, about {4:hh\:mm} left' -f $Counter.Done, $Counter.Total, (Format-Size $Counter.Bytes), $rate, $eta) `
+                        -PercentComplete ([int](100 * [Math]::Min($Counter.Done, $Counter.Total) / [Math]::Max($Counter.Total, 1)))
+                }
+            }
+            if ($hadPartial) { Start-Sleep -Seconds 5 }   # let Outlook see the new items before they are checked
+        } catch {
+            $ex = Get-InnerException $_
+            $hint = Get-MapiHint $ex.HResult
+            Write-Log ('{0} {1}: {2}{3}' -f $Pst.Label, $Folder.Path, $ex.Message, $(if ($hint) { "  $hint" } else { '' })) 'WARN'
+            if ($attempt -lt $MaxRetries) {
+                $delay = [int](10 * [Math]::Pow(3, $attempt - 1))
+                Write-Log ('Reconnecting in {0} s ...' -f $delay) 'INFO'
+                Start-Sleep -Seconds $delay
+                try { Reset-Mapi } catch { Write-Log ('MAPI logon failed: {0}' -f (Get-InnerException $_).Message) 'WARN' }
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+$ol = $null
+$script:Mapi = $null
+$pstList = @()
+$exitCode = 0
+try {
+    $years = @(Expand-Years $Year)
+    $targets = @(Get-Targets -Years $years)
+    if (-not $OutDir) { $OutDir = Join-Path $script:ScriptDir 'export' }
+    $OutDir = [Environment]::ExpandEnvironmentVariables($OutDir)
+    foreach ($d in @($OutDir, (Join-Path $OutDir 'logs'))) { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d) } }
+    $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+    $script:LogFile = Join-Path (Join-Path $OutDir 'logs') ('export_{0}.log' -f (Get-Date).ToString('yyyyMMdd-HHmmss', $script:Inv))
+    Write-Log ('ArchiveExport {0}, PowerShell {1}, -Year {2}{3}, output {4}' -f $script:Version, $PSVersionTable.PSVersion, ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }), $OutDir) 'STEP'
+    if ($OutDir -match 'OneDrive') { Write-Log 'The output folder seems to be in OneDrive; PST files should be kept on a local disk.' 'WARN' }
+    if (-not $PlanOnly) {
+        Test-Bitness
+        if (-not ('ArchiveExport.MapiSession' -as [type])) { Add-Type -TypeDefinition $mapiSource -Language CSharp }
+    }
+
+    $ol = Connect-Outlook
+    $ns = $ol.Ns
+    $script:ProfileName = [string]$ns.CurrentProfileName
+    $srcStore = Get-SourceStore -Ns $ns
+    $script:SourceStoreId = [string]$srcStore.StoreID
+    Write-Log ('Archive: {0}' -f $srcStore.DisplayName) 'OK'
+
+    # ---- Plan ----
+    Write-Log 'Reading the archive (items are not opened; about 5 minutes for 100,000 items) ...' 'STEP'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $plan = Read-SourcePlan -Store $srcStore -Years $years
+    Clear-ComObject $srcStore
+    Write-Log ('{0} item(s) scanned in {1:N0} s.' -f $plan.Scanned, $sw.Elapsed.TotalSeconds) 'OK'
+    foreach ($s in $plan.Skipped) { Write-Log ('Skipped: {0} ({1} item(s), with subfolders)' -f $s.Folder, $s.Items) 'INFO' }
+    if ($plan.NoDate -gt 0) { Write-Log ('{0} item(s) have no date at all and are not exported.' -f $plan.NoDate) 'WARN' }
+
+    $typeByPath = @{}; foreach ($f in $plan.Folders) { $typeByPath[$f.Path] = $f.Type }
+    $summary = foreach ($t in $targets) {
+        $n = 0; $bytes = [long]0; $folders = 0
+        foreach ($f in $plan.Folders) {
+            $mine = Select-TargetItems -Items $f.Items -Set $t.Years
+            if ($mine.Count) { $folders++; $n += $mine.Count; $bytes += [long](($mine | Measure-Object Size -Sum).Sum) }
+        }
+        [pscustomobject]@{ File = ('Archive_{0}.pst' -f $t.Label); Items = $n; Size = (Format-Size $bytes); Bytes = $bytes; Folders = $folders; Target = $t }
+    }
+    $summary = @($summary)
+    Write-Host ''
+    $summaryText = ($summary | Select-Object File, Items, Size, Folders | Format-Table -AutoSize | Out-String).TrimEnd()
+    Write-Host $summaryText
+    Write-Log $summaryText 'INFO' -FileOnly
+    Write-Host ''
+    if ($null -ne $plan.LatestMail) {
+        $latest = $plan.LatestMail
+        foreach ($t in $targets) {
+            if ($t.MaxYear -ge $latest.Year) {
+                Write-Log ('Archive_{0}.pst: the archive holds mail only up to {1}; the rest of {2} is still in the mailbox. Run the same command later to add the new items (only missing items are copied).' -f $t.Label, $latest.ToString('yyyy-MM-dd', $script:Inv), $latest.Year) 'WARN'
+            }
+        }
+    }
+    $needed = [long](($summary | Measure-Object Bytes -Sum).Sum)
+    try {
+        $free = (New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($OutDir))).AvailableFreeSpace
+        if ($free -lt 1.3 * $needed) { Write-Log ('Free space {0} may not be enough for {1} of data.' -f (Format-Size $free), (Format-Size $needed)) 'WARN' }
+    } catch { }
+    foreach ($s in $summary) { if ($s.Bytes -gt 40GB) { Write-Log ('{0}: {1} is close to the 50 GB PST limit; split the years.' -f $s.File, $s.Size) 'WARN' } }
+    if ($PlanOnly) { Write-Log 'Plan only: nothing was copied.' 'OK'; return }
+
+    # ---- Copy, target by target ----
+    Reset-Mapi
+    Write-Log ('MAPI session opened on profile "{0}".' -f $script:ProfileName) 'OK'
+    $counter = @{ Done = 0; Bytes = [long]0; Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
+    $allOk = $true
+    foreach ($s in $summary) {
+        $t = $s.Target
+        if ($s.Items -eq 0) { Write-Log ('{0}: no items, skipped.' -f $s.File) 'INFO'; continue }
+        Write-Log ('{0}: {1} item(s), {2} in {3} folder(s)' -f $s.File, $s.Items, $s.Size, $s.Folders) 'STEP'
+        $pst = Open-TargetPst -Ns $ns -Target $t
+        $pstList += $pst
+        $journalFile = Join-Path $OutDir ('Archive_{0}.nokey.txt' -f $t.Label)
+        $journal = @{}
+        if (Test-Path -LiteralPath $journalFile) { foreach ($l in [System.IO.File]::ReadAllLines($journalFile)) { if ($l.Trim()) { $journal[$l.Trim()] = $true } } }
+        $checks = @()
+        $targetWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        foreach ($f in $plan.Folders) {
+            $mine = Select-TargetItems -Items $f.Items -Set $t.Years
+            if ($mine.Count -eq 0) { continue }
+            $left = Copy-FolderYear -Ns $ns -Folder $f -Items $mine -Pst $pst -TypeByPath $typeByPath -Journal $journal -JournalFile $journalFile -Counter $counter
+            $inPst = -1
+            try { $inPst = [int]$script:Mapi.CountItems((Get-MapiFolder -StoreId $pst.StoreId -FolderId $pst.Folders[$f.Path] -Write $true)) } catch { }
+            $status = if ($left -eq 0 -and $inPst -ge $mine.Count) { 'OK' } else { 'INCOMPLETE' }
+            if ($status -ne 'OK') { $allOk = $false }
+            $checks += [pscustomobject]@{ Folder = $f.Path; Expected = $mine.Count; InPst = $inPst; Missing = $left; Status = $status }
+            Write-Log ('{0} {1}: {2} item(s) expected, {3} in the PST.' -f $t.Label, $f.Path, $mine.Count, $inPst) $(if ($status -eq 'OK') { 'OK' } else { 'WARN' })
+        }
+        $enc = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+        $checks | Export-Csv -LiteralPath (Join-Path $OutDir ('Archive_{0}.check.csv' -f $t.Label)) -Encoding $enc -UseCulture @script:CsvArgs
+        $bad = @($checks | Where-Object { $_.Status -ne 'OK' }).Count
+        Write-Log ('{0}: done in {1:hh\:mm\:ss}; {2} folder(s) complete, {3} incomplete. File size {4}.' -f $s.File, $targetWatch.Elapsed, ($checks.Count - $bad), $bad, (Format-Size (Get-Item -LiteralPath $pst.Path).Length)) $(if ($bad) { 'WARN' } else { 'OK' })
+    }
+    Write-Progress -Activity 'Copying' -Completed
+    if (-not $allOk) {
+        Write-Log 'Some folders are incomplete. Run the same command again: only missing items are copied.' 'WARN'
+        $exitCode = 2
+    } else {
+        Write-Log ('All requested years are complete ({0} item(s) copied in this run).' -f $counter.Done) 'OK'
+    }
+} catch {
+    $ex = Get-InnerException $_
+    $hint = Get-MapiHint $ex.HResult
+    Write-Log ('{0}{1}' -f $ex.Message, $(if ($hint) { "  $hint" } else { '' })) 'FAIL'
+    Write-Log ($_ | Out-String) 'FAIL' -FileOnly
+    Write-Log 'Run the same command again to continue: items already in the PST files are not copied again.' 'INFO'
+    $exitCode = 1
+} finally {
+    Write-Progress -Activity 'Copying' -Completed
+    if ($null -ne $script:Mapi) { try { $script:Mapi.Dispose() } catch { } }
+    foreach ($p in $pstList) {
+        if (-not $KeepAttached) {
+            $root = $null
+            try { $root = $p.Store.GetRootFolder(); $ol.Ns.RemoveStore($root) } catch { Write-Log ('Archive_{0}.pst could not be closed in Outlook: {1}' -f $p.Label, $_.Exception.Message) 'WARN' }
+            finally { Clear-ComObject $root }
+        }
+        Clear-ComObject $p.Store
+    }
+    if ($null -ne $ol) { Clear-ComObject $ol.Ns; Clear-ComObject $ol.App }
+    [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers()
+    if ($script:LogFile) { Write-Host ('Log: {0}' -f $script:LogFile) -ForegroundColor DarkGray }
+}
+exit $exitCode
