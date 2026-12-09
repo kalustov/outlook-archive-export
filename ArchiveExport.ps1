@@ -71,7 +71,7 @@
     Everything up to and including 2015 in one file, Archive_upto2015.pst.
 
 .NOTES
-    Version 0.9.2. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 0.9.3. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
     runs; if it is interrupted, run the same command again.
 
@@ -102,7 +102,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '0.9.2'
+$script:Version = '0.9.3'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -733,13 +733,16 @@ function Copy-FolderYear {
     # through Outlook, which may show the newest items of our own MAPI session with a delay; this
     # set prevents copying them twice on a retry.
     $done = @{}
+    $firstMissing = $null
     $attempt = 0
     while ($true) {
         $keys = Get-PstKeys -Ns $Ns -FolderId $dstId -StoreId $Pst.StoreId
         $todo = Get-MissingItems -Items $Items -PstKeys $keys -Journal $Journal -Done $done
-        if ($todo.Count -eq 0) { return 0 }
+        if ($null -eq $firstMissing) { $firstMissing = $todo.Count }
+        if ($todo.Count -eq 0) { $Counter.Copied += $firstMissing; return 0 }
         if ($attempt -ge $MaxRetries) {
             Write-Log ('{0} {1}: {2} item(s) could not be copied after {3} attempts.' -f $Pst.Label, $Folder.Path, $todo.Count, $MaxRetries) 'WARN'
+            $Counter.Copied += ($firstMissing - $todo.Count)
             return $todo.Count
         }
         $attempt++
@@ -860,7 +863,7 @@ try {
     # ---- Copy, target by target ----
     Reset-Mapi
     Write-Log ('MAPI session opened on profile "{0}".' -f $script:ProfileName) 'OK'
-    $counter = @{ Done = 0; Bytes = [long]0; Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
+    $counter = @{ Done = 0; Copied = 0; Bytes = [long]0; Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
     $allOk = $true
     foreach ($s in $summary) {
         $t = $s.Target
@@ -894,7 +897,7 @@ try {
         Write-Log 'Some folders are incomplete. Run the same command again: only missing items are copied.' 'WARN'
         $exitCode = 2
     } else {
-        Write-Log ('All requested years are complete ({0} item(s) copied in this run).' -f $counter.Done) 'OK'
+        Write-Log ('All requested years are complete ({0} item(s) copied in this run).' -f $counter.Copied) 'OK'
     }
 } catch {
     $ex = Get-InnerException $_
