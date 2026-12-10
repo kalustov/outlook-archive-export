@@ -73,6 +73,13 @@ If your profile contains several archives (shared mailboxes), give the full name
    per folder. Logs are written to `export\logs`. At the end the PST files are closed in Outlook
    (use `-KeepAttached` to keep them open).
 
+### Contacts
+
+A contact has no meaningful year, so contact folders are left out of the year files. Export them
+separately into one file, `<prefix>_Contacts.pst`, with `-Contacts` (instead of `-Year`).
+Running it again adds new contacts only; for a fresh copy of changed contacts, delete the file
+and run it again.
+
 ### Skipped folders
 
 Deleted Items, Junk Email, Sync Issues and Outbox (recognised by type, in any language) and
@@ -106,6 +113,7 @@ the archive:
 .\ArchiveInventory.ps1 -StoreName 'name@example.org'
 .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year ..2026 -PlanOnly
 .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox
 ```
 
 The mailbox is in use: a backup is a snapshot. Running the same command later adds new items;

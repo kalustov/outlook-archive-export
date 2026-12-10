@@ -34,6 +34,13 @@
     Year(s) to export: 2015, or 2013,2014, or 2013-2016, or ..2015 (everything up to and including
     2015). Combinations are allowed. Each year goes into its own PST unless -Combine is given.
 
+.PARAMETER Contacts
+    Export the contact folders instead of the years: all contacts in one file,
+    <FilePrefix>_Contacts.pst, with the folder structure. -Year is not used. Without -Contacts,
+    contact folders are left out of the year files, since a contact has no meaningful year.
+    Running it again adds new contacts only; a contact changed later keeps its old version in the
+    PST, so for a fresh copy delete <FilePrefix>_Contacts.pst and run it again.
+
 .PARAMETER Combine
     Put all requested years into one PST: Archive_<first>-<last>.pst, or Archive_upto<year>.pst
     for ..<year>. A recurring series that falls into several of these years is copied once. Run
@@ -76,11 +83,14 @@
     .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year ..2015 -Combine
     Everything up to and including 2015 in one file, Archive_upto2015.pst.
 .EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox
+    All contact folders of the mailbox in one file, Mailbox_Contacts.pst.
+.EXAMPLE
     .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 0.10.1. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 1.0.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
     runs; if it is interrupted, run the same command again.
 
@@ -98,7 +108,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$StoreName,
-    [Parameter(Mandatory = $true)][string[]]$Year,
+    [string[]]$Year = @(),
+    [switch]$Contacts,
     [switch]$Combine,
     [string]$OutDir,
     [string[]]$SkipFolder = @(),
@@ -112,7 +123,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '0.10.1'
+$script:Version = '1.0.0'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -557,12 +568,13 @@ function Get-ItemYears {
 
 function Read-SourcePlan {
     # Walks the archive and returns the folders with their items of the requested years.
-    param($Store, [int[]]$Years)
+    param($Store, [int[]]$Years, [bool]$ContactsMode)
     $script:ColumnWarned = @{}
     $defaultIds = Get-DefaultSkipIds -Store $Store
     $result = [pscustomobject]@{
         Folders = New-Object System.Collections.Generic.List[object]
         Skipped = New-Object System.Collections.Generic.List[object]
+        ContactFolders = New-Object System.Collections.Generic.List[object]
         NoDate = 0; LatestMail = $null; Scanned = 0
     }
     $yearSet = @{}; foreach ($y in $Years) { $yearSet[$y] = $true }
@@ -583,29 +595,40 @@ function Read-SourcePlan {
             }
             $type = 0; try { $type = [int]$folder.DefaultItemType } catch { }
             $items = New-Object System.Collections.Generic.List[object]
-            Write-Progress -Activity 'Reading the archive' -Status $path
+            Write-Progress -Activity 'Reading the source folders' -Status $path
+            # Contact folders go only into the contacts file (-Contacts), everything else only into
+            # the year files. Subfolders are visited in both cases.
+            $isContacts = ($type -eq 2)
+            $readItems = if ($ContactsMode) { $isContacts } else { -not $isContacts }
+            if ($isContacts -and -not $ContactsMode) {
+                $n = 0; $its = $null; try { $its = $folder.Items; $n = [int]$its.Count } catch { } finally { Clear-ComObject $its }
+                $result.ContactFolders.Add([pscustomobject]@{ Folder = $path; Items = $n })
+            }
             $table = $null
-            try { $table = $folder.GetTable() }
+            if ($readItems) { try { $table = $folder.GetTable() }
             catch {
                 Write-Log ('{0}: the folder could not be read ({1}); it is NOT exported.' -f $path, $_.Exception.Message) 'WARN'
                 $result.Skipped.Add([pscustomobject]@{ Folder = ($path + ' (read error)'); Items = -1 })
-            }
+            } }
             if ($null -ne $table) { try {
                 $map = Add-TableColumns $table
                 while (-not $table.EndOfTable) {
                     $row = $table.GetNextRow()
                     try { $v = $row.GetValues() } finally { Clear-ComObject $row }
                     $result.Scanned++
-                    $info = Get-ItemYears -Map $map -Values $v -CurrentYear $currentYear
-                    if ($info.Years.Count -eq 0) { $result.NoDate++; continue }
-                    if ($info.Mail -and ($null -eq $result.LatestMail -or $info.Date -gt $result.LatestMail)) { $result.LatestMail = $info.Date }
-                    $mine = [int[]]@($info.Years | Where-Object { $yearSet.ContainsKey($_) })
-                    if ($mine.Count -eq 0) { continue }
+                    if ($ContactsMode) { $mine = [int[]]@(0) }   # contacts: no year
+                    else {
+                        $info = Get-ItemYears -Map $map -Values $v -CurrentYear $currentYear
+                        if ($info.Years.Count -eq 0) { $result.NoDate++; continue }
+                        if ($info.Mail -and ($null -eq $result.LatestMail -or $info.Date -gt $result.LatestMail)) { $result.LatestMail = $info.Date }
+                        $mine = [int[]]@($info.Years | Where-Object { $yearSet.ContainsKey($_) })
+                        if ($mine.Count -eq 0) { continue }
+                    }
                     $size = [long]0
                     if ($map.ContainsKey('Size')) { $raw = $v[$map['Size']]; if ($null -ne $raw -and $raw -isnot [System.DBNull]) { try { $size = [long]$raw } catch { } } }
                     $key = if ($map.ContainsKey('Key')) { ConvertTo-HexString $v[$map['Key']] } else { '' }
                     $items.Add([pscustomobject]@{ Id = (ConvertTo-HexString $v[$map['Id']]); Key = $key; Years = $mine; Size = $size })
-                    if ($result.Scanned % 1000 -eq 0) { Write-Progress -Activity 'Reading the archive' -Status ('{0}: {1} items scanned in total' -f $path, $result.Scanned) }
+                    if ($result.Scanned % 1000 -eq 0) { Write-Progress -Activity 'Reading the source folders' -Status ('{0}: {1} items scanned in total' -f $path, $result.Scanned) }
                 }
             } finally { Clear-ComObject $table } }
             $result.Folders.Add([pscustomobject]@{ Path = $path; Name = $name; EntryId = $entryId; Type = $type; Items = $items })
@@ -620,7 +643,7 @@ function Read-SourcePlan {
             } finally { Clear-ComObject $subs }
         } finally { Clear-ComObject $folder }
     }
-    Write-Progress -Activity 'Reading the archive' -Completed
+    Write-Progress -Activity 'Reading the source folders' -Completed
     return $result
 }
 
@@ -781,7 +804,9 @@ function Copy-FolderYear {
                     $Counter.Bytes += ($chunk | Measure-Object Size -Sum).Sum
                     $elapsed = $Counter.Watch.Elapsed.TotalSeconds
                     $rate = if ($elapsed -gt 0) { $Counter.Done / $elapsed } else { 0 }
-                    $eta = if ($rate -gt 0) { [TimeSpan]::FromSeconds(($Counter.Total - $Counter.Done) / $rate) } else { [TimeSpan]::Zero }
+                    # remaining time by data volume: small items are copied much faster than mail with attachments
+                    $byteRate = if ($elapsed -gt 0) { $Counter.Bytes / $elapsed } else { 0 }
+                    $eta = if ($byteRate -gt 0) { [TimeSpan]::FromSeconds([Math]::Max(0, $Counter.TotalBytes - $Counter.Bytes) / $byteRate) } else { [TimeSpan]::Zero }
                     Write-Progress -Activity ('Copying {0} to {1}' -f $Folder.Path, (Split-Path $Pst.Path -Leaf)) `
                         -Status ('{0} of {1} item(s), {2}, {3:N1} items/s, about {4:hh\:mm} left' -f $Counter.Done, $Counter.Total, (Format-Size $Counter.Bytes), $rate, $eta) `
                         -PercentComplete ([int](100 * [Math]::Min($Counter.Done, $Counter.Total) / [Math]::Max($Counter.Total, 1)))
@@ -810,14 +835,22 @@ $script:Mapi = $null
 $pstList = @()
 $exitCode = 0
 try {
-    $years = @(Expand-Years $Year)
-    $targets = @(Get-Targets -Years $years)
+    if ($Contacts) {
+        if (@($Year).Count -gt 0 -or $Combine) { throw '-Contacts exports all contacts into one file; do not combine it with -Year or -Combine.' }
+        $years = @(0)
+        $targets = @([pscustomobject]@{ Label = 'Contacts'; Years = @{ 0 = $true }; MaxYear = 0 })
+    } else {
+        if (@($Year).Count -eq 0) { throw 'Give -Year (for example -Year 2015, 2013-2016 or ..2015), or -Contacts for the contact folders.' }
+        $years = @(Expand-Years $Year)
+        $targets = @(Get-Targets -Years $years)
+    }
     if (-not $OutDir) { $OutDir = Join-Path $script:ScriptDir 'export' }
     $OutDir = [Environment]::ExpandEnvironmentVariables($OutDir)
     foreach ($d in @($OutDir, (Join-Path $OutDir 'logs'))) { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d) } }
     $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
     $script:LogFile = Join-Path (Join-Path $OutDir 'logs') ('export_{0}.log' -f (Get-Date).ToString('yyyyMMdd-HHmmss', $script:Inv))
-    Write-Log ('ArchiveExport {0}, PowerShell {1}, -Year {2}{3}, output {4}' -f $script:Version, $PSVersionTable.PSVersion, ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }), $OutDir) 'STEP'
+    $what = if ($Contacts) { '-Contacts' } else { '-Year {0}{1}' -f ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }) }
+    Write-Log ('ArchiveExport {0}, PowerShell {1}, {2}, output {3}' -f $script:Version, $PSVersionTable.PSVersion, $what, $OutDir) 'STEP'
     if ($OutDir -match 'OneDrive') { Write-Log 'The output folder seems to be in OneDrive; PST files should be kept on a local disk.' 'WARN' }
     if (-not $PlanOnly) {
         Test-Bitness
@@ -838,12 +871,13 @@ try {
     }
 
     # ---- Plan ----
-    Write-Log 'Reading the archive (items are not opened; about 5 minutes for 100,000 items) ...' 'STEP'
+    Write-Log ('Reading {0} (items are not opened; about 5 minutes for 100,000 items) ...' -f $(if ($script:IsPrimary) { 'the mailbox' } else { 'the archive' })) 'STEP'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $plan = Read-SourcePlan -Store $srcStore -Years $years
+    $plan = Read-SourcePlan -Store $srcStore -Years $years -ContactsMode ([bool]$Contacts)
     Clear-ComObject $srcStore
     Write-Log ('{0} item(s) scanned in {1:N0} s.' -f $plan.Scanned, $sw.Elapsed.TotalSeconds) 'OK'
     foreach ($s in $plan.Skipped) { Write-Log ('Skipped: {0} ({1} item(s), with subfolders)' -f $s.Folder, $s.Items) 'INFO' }
+    foreach ($c in $plan.ContactFolders) { Write-Log ('Contacts: {0} ({1} item(s)) is not split by year; export it with -Contacts.' -f $c.Folder, $c.Items) 'INFO' }
     if ($plan.NoDate -gt 0) { Write-Log ('{0} item(s) have no date at all and are not exported.' -f $plan.NoDate) 'WARN' }
 
     $typeByPath = @{}; foreach ($f in $plan.Folders) { $typeByPath[$f.Path] = $f.Type }
@@ -892,7 +926,7 @@ try {
     # ---- Copy, target by target ----
     Reset-Mapi
     Write-Log ('MAPI session opened on profile "{0}".' -f $script:ProfileName) 'OK'
-    $counter = @{ Done = 0; Copied = 0; Bytes = [long]0; Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
+    $counter = @{ Done = 0; Copied = 0; Bytes = [long]0; TotalBytes = [long](($summary | Measure-Object Bytes -Sum).Sum); Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
     $allOk = $true
     foreach ($s in $summary) {
         $t = $s.Target
