@@ -90,7 +90,26 @@ is `$SkipNames` at the top of `ArchiveExport.ps1`; more folders can be skipped w
 | `2013-2016 -Combine` | `Archive_2013-2016.pst` |
 | `..2015 -Combine` | `Archive_upto2015.pst` (everything up to and including 2015) |
 
+With `-FilePrefix Mailbox` the files are called `Mailbox_<year>.pst` instead.
+
 Use the same `-Year` value when you resume, so the same file is used.
+
+## Primary mailbox
+
+The same method works for the primary mailbox, but not in Cached Exchange Mode: Outlook then
+shows only the cached part of the mailbox (for example the last year), and the export stops with
+a message. Create a second Outlook profile without Cached Exchange Mode, start Outlook with it
+(`outlook.exe /profile "<name>"`) and use `-FilePrefix` so the files are not mixed with those of
+the archive:
+
+```powershell
+.\ArchiveInventory.ps1 -StoreName 'name@example.org'
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year ..2026 -PlanOnly
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
+```
+
+The mailbox is in use: a backup is a snapshot. Running the same command later adds new items;
+items deleted in the mailbox stay in the PST.
 
 ## Notes
 
@@ -99,8 +118,6 @@ Use the same `-Year` value when you resume, so the same file is used.
 - An archive usually receives items from the mailbox by a retention policy (for example, mail
   older than 3 years). The most recent year in the archive is therefore incomplete; the export
   warns about it, and the year can be exported again later to add the new items.
-- The primary mailbox is not supported yet. In Cached Exchange Mode Outlook only shows the
-  cached part of the mailbox to these scripts.
 - Mail is personal data. Treat the PST files accordingly.
 
 ## License

@@ -57,6 +57,12 @@
     Read the archive and show per year how many items and how much data would be exported, and
     which folders are skipped; copy nothing.
 
+.PARAMETER FilePrefix
+    First part of the file names: <FilePrefix>_<year>.pst, .check.csv, .nokey.txt. Default:
+    'Archive'. Use for example 'Mailbox' when exporting the primary mailbox, so its files are not
+    mixed with those of the archive. The PST is shown in Outlook as "Online Archive <year>" for
+    'Archive' and as "<FilePrefix> <year>" otherwise.
+
 .PARAMETER KeepAttached
     Leave the PST files open in Outlook at the end.
 
@@ -69,9 +75,12 @@
 .EXAMPLE
     .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year ..2015 -Combine
     Everything up to and including 2015 in one file, Archive_upto2015.pst.
+.EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
+    The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 0.9.3. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 0.10.1. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
     runs; if it is interrupted, run the same command again.
 
@@ -96,13 +105,14 @@ param(
     [ValidateRange(1, 1000)][int]$BatchSize = 100,
     [ValidateRange(1, 20)][int]$MaxRetries = 3,
     [switch]$PlanOnly,
-    [switch]$KeepAttached
+    [switch]$KeepAttached,
+    [ValidatePattern('^[A-Za-z0-9_\-]+$')][string]$FilePrefix = 'Archive'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '0.9.3'
+$script:Version = '0.10.1'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -116,7 +126,8 @@ $SkipNames = @(
     'Deleted Items', 'Junk Email', 'Sync Issues', 'Conflicts', 'Local Failures', 'Server Failures',
     'Outbox', 'PersonMetadata', 'Conversation Action Settings', 'Quick Step Settings', 'RSS Feeds',
     'Yammer Root', 'ExternalContacts', 'Social Activity Notifications', 'Recipient Cache',
-    'Companies', 'Organizational Contacts', 'GAL Contacts', 'Recoverable Items'
+    'Companies', 'Organizational Contacts', 'GAL Contacts', 'Recoverable Items',
+    'Suggested Contacts', 'Birthdays', 'Files'
 )
 
 # MAPI properties read through Folder.GetTable (date values in UTC)
@@ -619,7 +630,7 @@ function Read-SourcePlan {
 function Open-TargetPst {
     # Opens <OutDir>\Archive_<label>.pst in Outlook (creating it as Unicode PST if needed).
     param($Ns, $Target)
-    $path = Join-Path $OutDir ('Archive_{0}.pst' -f $Target.Label)
+    $path = Join-Path $OutDir ('{0}_{1}.pst' -f $FilePrefix, $Target.Label)
     $store = Find-StoreByPath -Ns $Ns -Path $path
     if ($null -eq $store) {
         $Ns.AddStoreEx($path, 2)   # 2 = olStoreUnicode
@@ -627,7 +638,7 @@ function Open-TargetPst {
         if ($null -eq $store) { throw ('{0} did not appear in the Outlook profile.' -f $path) }
     }
     $root = $store.GetRootFolder()
-    try { $label = 'Online Archive {0}' -f $Target.Label; if ([string]$root.Name -ne $label) { $root.Name = $label } } finally { Clear-ComObject $root }
+    try { $label = '{0} {1}' -f $(if ($FilePrefix -eq 'Archive') { 'Online Archive' } else { $FilePrefix }), $Target.Label; if ([string]$root.Name -ne $label) { $root.Name = $label } } finally { Clear-ComObject $root }
     return [pscustomobject]@{ Label = $Target.Label; Path = $path; StoreId = [string]$store.StoreID; Store = $store; Folders = @{} }
 }
 
@@ -771,7 +782,7 @@ function Copy-FolderYear {
                     $elapsed = $Counter.Watch.Elapsed.TotalSeconds
                     $rate = if ($elapsed -gt 0) { $Counter.Done / $elapsed } else { 0 }
                     $eta = if ($rate -gt 0) { [TimeSpan]::FromSeconds(($Counter.Total - $Counter.Done) / $rate) } else { [TimeSpan]::Zero }
-                    Write-Progress -Activity ('Copying {0} to Archive_{1}.pst' -f $Folder.Path, $Pst.Label) `
+                    Write-Progress -Activity ('Copying {0} to {1}' -f $Folder.Path, (Split-Path $Pst.Path -Leaf)) `
                         -Status ('{0} of {1} item(s), {2}, {3:N1} items/s, about {4:hh\:mm} left' -f $Counter.Done, $Counter.Total, (Format-Size $Counter.Bytes), $rate, $eta) `
                         -PercentComplete ([int](100 * [Math]::Min($Counter.Done, $Counter.Total) / [Math]::Max($Counter.Total, 1)))
                 }
@@ -818,7 +829,13 @@ try {
     $script:ProfileName = [string]$ns.CurrentProfileName
     $srcStore = Get-SourceStore -Ns $ns
     $script:SourceStoreId = [string]$srcStore.StoreID
-    Write-Log ('Archive: {0}' -f $srcStore.DisplayName) 'OK'
+    $storeType = -1; try { $storeType = [int]$srcStore.ExchangeStoreType } catch { }
+    $cached = $false; try { $cached = [bool]$srcStore.IsCachedExchange } catch { }
+    $script:IsPrimary = ($storeType -eq 0)
+    Write-Log ('Source: {0}{1}' -f $srcStore.DisplayName, $(if ($script:IsPrimary) { ' (primary mailbox)' } else { '' })) 'OK'
+    if ($cached) {
+        throw ("'{0}' is opened in Cached Exchange Mode: Outlook shows only the cached part of it (for example the last year). Start Outlook with a profile without Cached Exchange Mode and run the script again." -f $srcStore.DisplayName)
+    }
 
     # ---- Plan ----
     Write-Log 'Reading the archive (items are not opened; about 5 minutes for 100,000 items) ...' 'STEP'
@@ -836,7 +853,7 @@ try {
             $mine = Select-TargetItems -Items $f.Items -Set $t.Years
             if ($mine.Count) { $folders++; $n += $mine.Count; $bytes += [long](($mine | Measure-Object Size -Sum).Sum) }
         }
-        [pscustomobject]@{ File = ('Archive_{0}.pst' -f $t.Label); Items = $n; Size = (Format-Size $bytes); Bytes = $bytes; Folders = $folders; Target = $t }
+        [pscustomobject]@{ File = ('{0}_{1}.pst' -f $FilePrefix, $t.Label); Items = $n; Size = (Format-Size $bytes); Bytes = $bytes; Folders = $folders; Target = $t }
     }
     $summary = @($summary)
     Write-Host ''
@@ -844,11 +861,15 @@ try {
     Write-Host $summaryText
     Write-Log $summaryText 'INFO' -FileOnly
     Write-Host ''
-    if ($null -ne $plan.LatestMail) {
+    if ($script:IsPrimary) {
+        foreach ($t in $targets) {
+            if ($t.MaxYear -ge (Get-Date).Year) { Write-Log ('{0}_{1}.pst: the mailbox is in use; mail that arrives later is added by running the same command again (only missing items are copied).' -f $FilePrefix, $t.Label) 'INFO' }
+        }
+    } elseif ($null -ne $plan.LatestMail) {
         $latest = $plan.LatestMail
         foreach ($t in $targets) {
             if ($t.MaxYear -ge $latest.Year) {
-                Write-Log ('Archive_{0}.pst: the archive holds mail only up to {1}; the rest of {2} is still in the mailbox. Run the same command later to add the new items (only missing items are copied).' -f $t.Label, $latest.ToString('yyyy-MM-dd', $script:Inv), $latest.Year) 'WARN'
+                Write-Log ('{0}_{1}.pst: the archive holds mail only up to {2}; the rest of {3} is still in the mailbox. Run the same command later to add the new items (only missing items are copied).' -f $FilePrefix, $t.Label, $latest.ToString('yyyy-MM-dd', $script:Inv), $latest.Year) 'WARN'
             }
         }
     }
@@ -858,7 +879,15 @@ try {
         if ($free -lt 1.3 * $needed) { Write-Log ('Free space {0} may not be enough for {1} of data.' -f (Format-Size $free), (Format-Size $needed)) 'WARN' }
     } catch { }
     foreach ($s in $summary) { if ($s.Bytes -gt 40GB) { Write-Log ('{0}: {1} is close to the 50 GB PST limit; split the years.' -f $s.File, $s.Size) 'WARN' } }
-    if ($PlanOnly) { Write-Log 'Plan only: nothing was copied.' 'OK'; return }
+    if ($PlanOnly) {
+        $allYears = @{}; foreach ($y in $years) { $allYears[$y] = $true }
+        foreach ($f in $plan.Folders) {
+            $n = (Select-TargetItems -Items $f.Items -Set $allYears).Count
+            if ($n -gt 0) { Write-Log ('Included: {0} ({1} item(s), {2})' -f $f.Path, $n, $(if ($script:ItemTypeNames.ContainsKey($f.Type)) { $script:ItemTypeNames[$f.Type] } else { $f.Type })) 'INFO' }
+        }
+        Write-Log 'Plan only: nothing was copied.' 'OK'
+        return
+    }
 
     # ---- Copy, target by target ----
     Reset-Mapi
@@ -871,7 +900,7 @@ try {
         Write-Log ('{0}: {1} item(s), {2} in {3} folder(s)' -f $s.File, $s.Items, $s.Size, $s.Folders) 'STEP'
         $pst = Open-TargetPst -Ns $ns -Target $t
         $pstList += $pst
-        $journalFile = Join-Path $OutDir ('Archive_{0}.nokey.txt' -f $t.Label)
+        $journalFile = Join-Path $OutDir ('{0}_{1}.nokey.txt' -f $FilePrefix, $t.Label)
         $journal = @{}
         if (Test-Path -LiteralPath $journalFile) { foreach ($l in [System.IO.File]::ReadAllLines($journalFile)) { if ($l.Trim()) { $journal[$l.Trim()] = $true } } }
         $checks = @()
@@ -888,7 +917,7 @@ try {
             Write-Log ('{0} {1}: {2} item(s) expected, {3} in the PST.' -f $t.Label, $f.Path, $mine.Count, $inPst) $(if ($status -eq 'OK') { 'OK' } else { 'WARN' })
         }
         $enc = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
-        $checks | Export-Csv -LiteralPath (Join-Path $OutDir ('Archive_{0}.check.csv' -f $t.Label)) -Encoding $enc -UseCulture @script:CsvArgs
+        $checks | Export-Csv -LiteralPath (Join-Path $OutDir ('{0}_{1}.check.csv' -f $FilePrefix, $t.Label)) -Encoding $enc -UseCulture @script:CsvArgs
         $bad = @($checks | Where-Object { $_.Status -ne 'OK' }).Count
         Write-Log ('{0}: done in {1:hh\:mm\:ss}; {2} folder(s) complete, {3} incomplete. File size {4}.' -f $s.File, $targetWatch.Elapsed, ($checks.Count - $bad), $bad, (Format-Size (Get-Item -LiteralPath $pst.Path).Length)) $(if ($bad) { 'WARN' } else { 'OK' })
     }
@@ -912,7 +941,7 @@ try {
     foreach ($p in $pstList) {
         if (-not $KeepAttached) {
             $root = $null
-            try { $root = $p.Store.GetRootFolder(); $ol.Ns.RemoveStore($root) } catch { Write-Log ('Archive_{0}.pst could not be closed in Outlook: {1}' -f $p.Label, $_.Exception.Message) 'WARN' }
+            try { $root = $p.Store.GetRootFolder(); $ol.Ns.RemoveStore($root) } catch { Write-Log ('{0}_{1}.pst could not be closed in Outlook: {2}' -f $FilePrefix, $p.Label, $_.Exception.Message) 'WARN' }
             finally { Clear-ComObject $root }
         }
         Clear-ComObject $p.Store
