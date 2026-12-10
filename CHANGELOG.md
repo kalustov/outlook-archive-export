@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 - 2026-12-10
+
+### ArchiveExport.ps1 1.1.0
+
+- Keeps Windows from going to sleep while the script runs (`SetThreadExecutionState`; the display
+  can still turn off). The request is released when the script ends. `-AllowSleep` turns this off.
+
 ## 1.0.0 - 2026-12-10
 
 First release. Tested on a full export of an Online Archive (about 109,000 items, 14 GB,

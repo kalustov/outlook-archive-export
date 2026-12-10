@@ -69,6 +69,8 @@ If your profile contains several archives (shared mailboxes), give the full name
    (by `PR_SEARCH_KEY`, which a copy keeps) and copies only the missing ones. If a run is
    interrupted (Ctrl+C, network, sleep), **run the same command again**. The same way, a year
    that is not complete in the archive yet can be topped up later.
+   While it runs, the script keeps Windows from going to sleep (the display can still turn off;
+   closing the lid still puts the computer to sleep). Use `-AllowSleep` to turn this off.
 5. **Check.** `Archive_<year>.check.csv` compares the expected and the actual number of items
    per folder. Logs are written to `export\logs`. At the end the PST files are closed in Outlook
    (use `-KeepAttached` to keep them open).

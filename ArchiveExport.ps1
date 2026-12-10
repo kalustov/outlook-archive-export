@@ -70,6 +70,11 @@
     mixed with those of the archive. The PST is shown in Outlook as "Online Archive <year>" for
     'Archive' and as "<FilePrefix> <year>" otherwise.
 
+.PARAMETER AllowSleep
+    Let Windows go to sleep while the script runs. By default the script keeps the computer awake
+    until it ends (the display can still turn off). Closing the lid or pressing the sleep button
+    still puts the computer to sleep.
+
 .PARAMETER KeepAttached
     Leave the PST files open in Outlook at the end.
 
@@ -90,9 +95,10 @@
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 1.0.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 1.1.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
-    runs; if it is interrupted, run the same command again.
+    runs (the script keeps Windows from sleeping, but not from closing the lid); if it is interrupted,
+    run the same command again.
 
     Requirements:
       - Windows with classic Outlook (Microsoft 365 Apps / Outlook 2016 or later) and a configured
@@ -117,19 +123,21 @@ param(
     [ValidateRange(1, 20)][int]$MaxRetries = 3,
     [switch]$PlanOnly,
     [switch]$KeepAttached,
+    [switch]$AllowSleep,
     [ValidatePattern('^[A-Za-z0-9_\-]+$')][string]$FilePrefix = 'Archive'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $script:LogFile = $null
+$script:KeepAwakeWarned = $false
 
 # Folders skipped by name (at any level, with their subfolders). Default folders (Deleted Items,
 # Junk Email, Sync Issues, Outbox) are also recognised by type, in any language.
@@ -454,6 +462,28 @@ function Select-TargetItems {
     return , $out.ToArray()
 }
 
+function Set-KeepAwake {
+    # Asks Windows not to sleep while this script runs (SetThreadExecutionState). The request is
+    # renewed with every batch and released at the end; if the script stops in any other way,
+    # Windows drops it together with the process. The display may still turn off.
+    param([bool]$On)
+    if ($AllowSleep) { return }
+    try {
+        if (-not ('ArchiveExport.Power' -as [type])) {
+            Add-Type -Namespace ArchiveExport -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+        }
+        $ES_CONTINUOUS = [uint32]2147483648        # 0x80000000
+        $ES_SYSTEM_REQUIRED = [uint32]1             # 0x00000001; ES_DISPLAY_REQUIRED is not used
+        $flags = if ($On) { [uint32]($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED) } else { $ES_CONTINUOUS }
+        if ([ArchiveExport.Power]::SetThreadExecutionState($flags) -eq 0) { throw 'SetThreadExecutionState failed' }
+    } catch {
+        if (-not $script:KeepAwakeWarned) {
+            $script:KeepAwakeWarned = $true
+            Write-Log ('The computer could not be kept awake ({0}); keep it from sleeping yourself.' -f $_.Exception.Message) 'WARN'
+        }
+    }
+}
+
 function Test-Bitness {
     $platform = $null
     foreach ($p in @(
@@ -628,7 +658,7 @@ function Read-SourcePlan {
                     if ($map.ContainsKey('Size')) { $raw = $v[$map['Size']]; if ($null -ne $raw -and $raw -isnot [System.DBNull]) { try { $size = [long]$raw } catch { } } }
                     $key = if ($map.ContainsKey('Key')) { ConvertTo-HexString $v[$map['Key']] } else { '' }
                     $items.Add([pscustomobject]@{ Id = (ConvertTo-HexString $v[$map['Id']]); Key = $key; Years = $mine; Size = $size })
-                    if ($result.Scanned % 1000 -eq 0) { Write-Progress -Activity 'Reading the source folders' -Status ('{0}: {1} items scanned in total' -f $path, $result.Scanned) }
+                    if ($result.Scanned % 1000 -eq 0) { Set-KeepAwake $true; Write-Progress -Activity 'Reading the source folders' -Status ('{0}: {1} items scanned in total' -f $path, $result.Scanned) }
                 }
             } finally { Clear-ComObject $table } }
             $result.Folders.Add([pscustomobject]@{ Path = $path; Name = $name; EntryId = $entryId; Type = $type; Items = $items })
@@ -793,6 +823,7 @@ function Copy-FolderYear {
                     $chunk = @($list[$i..([Math]::Min($i + $BatchSize, $list.Count) - 1)])
                     $bin = New-Object 'byte[][]' $chunk.Count
                     for ($j = 0; $j -lt $chunk.Count; $j++) { $bin[$j] = ConvertFrom-Hex $chunk[$j].Id }
+                    Set-KeepAwake $true
                     $hr = $script:Mapi.CopyMessages($src, $dst, $bin)
                     if ($hr -ne 0) { $hadPartial = $true; Write-Log ('{0} {1}: a batch reported partial completion (0x{2:X8}); missing items are retried.' -f $Pst.Label, $Folder.Path, $hr) 'WARN' -FileOnly }
                     else { foreach ($c in $chunk) { $done[$c.Id] = $true } }
@@ -851,6 +882,9 @@ try {
     $script:LogFile = Join-Path (Join-Path $OutDir 'logs') ('export_{0}.log' -f (Get-Date).ToString('yyyyMMdd-HHmmss', $script:Inv))
     $what = if ($Contacts) { '-Contacts' } else { '-Year {0}{1}' -f ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }) }
     Write-Log ('ArchiveExport {0}, PowerShell {1}, {2}, output {3}' -f $script:Version, $PSVersionTable.PSVersion, $what, $OutDir) 'STEP'
+    $script:KeepAwakeWarned = $false
+    Set-KeepAwake $true
+    if (-not $AllowSleep -and -not $script:KeepAwakeWarned) { Write-Log 'The computer is kept awake until the script ends (the display can turn off; -AllowSleep turns this off).' 'INFO' }
     if ($OutDir -match 'OneDrive') { Write-Log 'The output folder seems to be in OneDrive; PST files should be kept on a local disk.' 'WARN' }
     if (-not $PlanOnly) {
         Test-Bitness
@@ -970,6 +1004,7 @@ try {
     Write-Log 'Run the same command again to continue: items already in the PST files are not copied again.' 'INFO'
     $exitCode = 1
 } finally {
+    Set-KeepAwake $false
     Write-Progress -Activity 'Copying' -Completed
     if ($null -ne $script:Mapi) { try { $script:Mapi.Dispose() } catch { } }
     foreach ($p in $pstList) {
