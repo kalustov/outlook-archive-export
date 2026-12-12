@@ -23,7 +23,8 @@ read: nothing in it is created, changed or deleted.
 - **Windows PowerShell 5.1** (built into Windows 10/11) or **PowerShell 7**. No modules are
   needed; a small C# helper for Extended MAPI is compiled at run time with `Add-Type`.
 - PowerShell must have the **same bitness as Office** (normally 64-bit). The scripts check this.
-- Run PowerShell **as a normal user**, not as Administrator, while Outlook is open.
+- Run PowerShell **as a normal user**, not as Administrator. If Outlook is not running, the
+  scripts start it in the background (and close it again at the end).
 - PST files must be allowed in your organization (`ArchiveInventory.ps1` shows the relevant
   policies).
 
@@ -107,19 +108,28 @@ Use the same `-Year` value when you resume, so the same file is used.
 
 The same method works for the primary mailbox, but not in Cached Exchange Mode: Outlook then
 shows only the cached part of the mailbox (for example the last year), and the export stops with
-a message. Create a second Outlook profile without Cached Exchange Mode, start Outlook with it
-(`outlook.exe /profile "<name>"`) and use `-FilePrefix` so the files are not mixed with those of
-the archive:
+a message. Create a second Outlook profile without Cached Exchange Mode (Control Panel > Mail >
+Show Profiles > Add), pass it with `-OutlookProfile` and use `-FilePrefix` so the files are not
+mixed with those of the archive. Close Outlook first: the script then starts it in the background
+with that profile and closes it at the end. (Outlook runs only once, so it cannot use another
+profile while it is open with your normal one.)
 
 ```powershell
-.\ArchiveInventory.ps1 -StoreName 'name@example.org'
-.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year ..2026 -PlanOnly
-.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
-.\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox
+.\ArchiveInventory.ps1 -StoreName 'name@example.org' -OutlookProfile 'Online'
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year ..2026 -PlanOnly -OutlookProfile 'Online'
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox -OutlookProfile 'Online'
+.\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox -OutlookProfile 'Online'
 ```
 
 The mailbox is in use: a backup is a snapshot. Running the same command later adds new items;
 items deleted in the mailbox stay in the PST.
+
+## Settings file
+
+Values used on every run can be kept in `OutlookArchiveExport.settings.psd1` next to the scripts:
+copy `OutlookArchiveExport.settings.example.psd1` and fill in `OutlookProfile`, `OutDir` and
+`SkipFolder`. Values given on the command line override the file; `-SettingsFile` points to
+another file. The settings file is listed in `.gitignore`.
 
 ## Notes
 

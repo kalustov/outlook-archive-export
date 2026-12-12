@@ -70,6 +70,18 @@
     mixed with those of the archive. The PST is shown in Outlook as "Online Archive <year>" for
     'Archive' and as "<FilePrefix> <year>" otherwise.
 
+.PARAMETER OutlookProfile
+    Outlook profile to use, e.g. a profile without Cached Exchange Mode for the primary mailbox.
+    If Outlook is not running, the script starts it in the background with this profile and closes
+    it again at the end. If Outlook is already running with another profile, the script stops:
+    Outlook runs only once and cannot switch profiles. Default: OutlookProfile in the settings
+    file, otherwise the running or default profile.
+
+.PARAMETER SettingsFile
+    Settings file with default values for -OutlookProfile, -OutDir and -SkipFolder. Default:
+    OutlookArchiveExport.settings.psd1 next to the script, if it exists (it is optional; see
+    OutlookArchiveExport.settings.example.psd1). Values given on the command line override it.
+
 .PARAMETER AllowSleep
     Let Windows go to sleep while the script runs. By default the script keeps the computer awake
     until it ends (the display can still turn off). Closing the lid or pressing the sleep button
@@ -91,14 +103,18 @@
     .\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox
     All contact folders of the mailbox in one file, Mailbox_Contacts.pst.
 .EXAMPLE
+    .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox -OutlookProfile 'Online'
+    The primary mailbox through a profile without Cached Exchange Mode; Outlook must be closed or
+    running with that profile.
+.EXAMPLE
     .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 1.1.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
-    as Office (normally 64-bit), while classic Outlook is open. Keep the computer awake during long
-    runs (the script keeps Windows from sleeping, but not from closing the lid); if it is interrupted,
-    run the same command again.
+    Version 1.2.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    as Office (normally 64-bit). If Outlook is not running, it is started in the background. The
+    script keeps Windows from sleeping, but not from closing the lid; if it is interrupted, run the
+    same command again.
 
     Requirements:
       - Windows with classic Outlook (Microsoft 365 Apps / Outlook 2016 or later) and a configured
@@ -124,13 +140,16 @@ param(
     [switch]$PlanOnly,
     [switch]$KeepAttached,
     [switch]$AllowSleep,
+    [string]$OutlookProfile,
+    [string]$SettingsFile,
     [ValidatePattern('^[A-Za-z0-9_\-]+$')][string]$FilePrefix = 'Archive'
 )
 
 Set-StrictMode -Version Latest
+$script:Bound = @($PSBoundParameters.Keys)
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '1.1.0'
+$script:Version = '1.2.0'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -501,8 +520,25 @@ function Test-Bitness {
 # ---------------------------------------------------------------------------
 # Outlook (COM)
 # ---------------------------------------------------------------------------
+function Get-OutlookProfiles {
+    $key = 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Profiles'
+    if (-not (Test-Path -LiteralPath $key)) { return @() }
+    return @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+}
+
 function Connect-Outlook {
+    # Connects to Outlook. If Outlook is not running, it is started in the background with -OutlookProfile
+    # (or the default profile). If it is already running, its profile is used; with -OutlookProfile
+    # it must be that profile, since Outlook runs only once and cannot switch profiles.
+    param([string]$ProfileName)
     Write-Log 'Connecting to Outlook ...' 'STEP'
+    $running = @(Get-Process -Name 'OUTLOOK' -ErrorAction SilentlyContinue).Count -gt 0
+    if ($ProfileName -and -not $running) {
+        $profiles = @(Get-OutlookProfiles)
+        if ($profiles.Count -gt 0 -and $profiles -notcontains $ProfileName) {
+            throw ("Outlook profile '{0}' does not exist. Profiles: {1}" -f $ProfileName, ($profiles -join ', '))
+        }
+    }
     try { $app = New-Object -ComObject Outlook.Application }
     catch {
         if ($_.Exception.Message -match '80080005') { throw 'Outlook could not be reached (0x80080005): start PowerShell normally, not as Administrator.' }
@@ -510,9 +546,52 @@ function Connect-Outlook {
         throw
     }
     $ns = $app.GetNamespace('MAPI')
-    try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
-    Write-Log ('Outlook {0}, profile "{1}".' -f $app.Version, $ns.CurrentProfileName) 'OK'
-    return @{ App = $app; Ns = $ns }
+    if ($ProfileName -and -not $running) {
+        Write-Log ('Outlook is not running; starting it in the background with profile "{0}" (this can take a minute) ...' -f $ProfileName) 'INFO'
+        $ns.Logon($ProfileName, [Type]::Missing, $false, $true)
+    } else {
+        try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
+    }
+    $current = [string]$ns.CurrentProfileName
+    if ($ProfileName -and $current -ne $ProfileName) {
+        Clear-ComObject $ns; Clear-ComObject $app
+        throw ('Outlook is running with profile "{0}", not "{1}". Close Outlook (the script then starts it with "{1}") or start it with that profile: outlook.exe /profile "{1}"' -f $current, $ProfileName)
+    }
+    Write-Log ('Outlook {0}, profile "{1}"{2}.' -f $app.Version, $current, $(if ($running) { '' } else { ', started by this script' })) 'OK'
+    return @{ App = $app; Ns = $ns; Started = (-not $running) }
+}
+
+function Disconnect-Outlook {
+    # Releases Outlook. Outlook started by this script is closed again unless a window of it was opened
+    # in the meantime, so a later normal start of Outlook uses the default profile.
+    param($Ol)
+    if ($null -eq $Ol) { return }
+    if ($Ol.Started) {
+        try {
+            if ([int]$Ol.App.Explorers.Count -eq 0 -and [int]$Ol.App.Inspectors.Count -eq 0) {
+                $Ol.App.Quit()
+                Write-Log 'Outlook, started by this script, was closed.' 'INFO'
+            }
+        } catch { }
+    }
+    Clear-ComObject $Ol.Ns; Clear-ComObject $Ol.App
+}
+
+function Read-ScriptSettings {
+    # OutlookArchiveExport.settings.psd1 next to the script (or -SettingsFile): OutlookProfile, OutDir,
+    # SkipFolder. Values given on the command line override it. The file is optional.
+    $path = if ($SettingsFile) { $SettingsFile } else { Join-Path $script:ScriptDir 'OutlookArchiveExport.settings.psd1' }
+    if (-not (Test-Path -LiteralPath $path)) {
+        if ($SettingsFile) { throw ('Settings file not found: {0}' -f $SettingsFile) }
+        return @{}
+    }
+    try { $data = Import-PowerShellDataFile -LiteralPath $path }
+    catch { throw ('The settings file {0} could not be read: {1}' -f $path, $_.Exception.Message) }
+    foreach ($k in @($data.Keys)) {
+        if (@('OutlookProfile', 'OutDir', 'SkipFolder') -notcontains $k) { Write-Log ("Unknown setting '{0}' in {1} is ignored." -f $k, (Split-Path $path -Leaf)) 'WARN' }
+    }
+    $data['Path'] = $path
+    return $data
 }
 
 function Get-SourceStore {
@@ -875,6 +954,10 @@ try {
         $years = @(Expand-Years $Year)
         $targets = @(Get-Targets -Years $years)
     }
+    $settings = Read-ScriptSettings
+    if ($script:Bound -notcontains 'OutlookProfile' -and $settings['OutlookProfile']) { $OutlookProfile = [string]$settings['OutlookProfile'] }
+    if ($script:Bound -notcontains 'OutDir' -and $settings['OutDir']) { $OutDir = [string]$settings['OutDir'] }
+    if ($settings['SkipFolder']) { $SkipFolder = @(@($settings['SkipFolder']) | ForEach-Object { [string]$_ } | Where-Object { $_ }) + @($SkipFolder) }
     if (-not $OutDir) { $OutDir = Join-Path $script:ScriptDir 'export' }
     $OutDir = [Environment]::ExpandEnvironmentVariables($OutDir)
     foreach ($d in @($OutDir, (Join-Path $OutDir 'logs'))) { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d) } }
@@ -882,6 +965,7 @@ try {
     $script:LogFile = Join-Path (Join-Path $OutDir 'logs') ('export_{0}.log' -f (Get-Date).ToString('yyyyMMdd-HHmmss', $script:Inv))
     $what = if ($Contacts) { '-Contacts' } else { '-Year {0}{1}' -f ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }) }
     Write-Log ('ArchiveExport {0}, PowerShell {1}, {2}, output {3}' -f $script:Version, $PSVersionTable.PSVersion, $what, $OutDir) 'STEP'
+    if ($settings['Path']) { Write-Log ('Settings: {0}' -f $settings['Path']) 'INFO' }
     $script:KeepAwakeWarned = $false
     Set-KeepAwake $true
     if (-not $AllowSleep -and -not $script:KeepAwakeWarned) { Write-Log 'The computer is kept awake until the script ends (the display can turn off; -AllowSleep turns this off).' 'INFO' }
@@ -891,7 +975,7 @@ try {
         if (-not ('ArchiveExport.MapiSession' -as [type])) { Add-Type -TypeDefinition $mapiSource -Language CSharp }
     }
 
-    $ol = Connect-Outlook
+    $ol = Connect-Outlook -ProfileName $OutlookProfile
     $ns = $ol.Ns
     $script:ProfileName = [string]$ns.CurrentProfileName
     $srcStore = Get-SourceStore -Ns $ns
@@ -1015,7 +1099,7 @@ try {
         }
         Clear-ComObject $p.Store
     }
-    if ($null -ne $ol) { Clear-ComObject $ol.Ns; Clear-ComObject $ol.App }
+    Disconnect-Outlook $ol
     [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers()
     if ($script:LogFile) { Write-Host ('Log: {0}' -f $script:LogFile) -ForegroundColor DarkGray }
 }

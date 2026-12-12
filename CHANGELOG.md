@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0 - 2026-12-12
+
+### ArchiveExport.ps1 1.2.0, ArchiveInventory.ps1 0.2.0
+
+- `-OutlookProfile`: if Outlook is not running, it is started in the background with this
+  profile and closed again at the end; if Outlook runs with another profile, the script stops
+  with an explanation. Without the parameter the running or default profile is used, as before.
+- Optional settings file `OutlookArchiveExport.settings.psd1` (example:
+  `OutlookArchiveExport.settings.example.psd1`) with `OutlookProfile`, `OutDir` and `SkipFolder`;
+  command line values override it. `-SettingsFile` points to another file.
+- Outlook no longer has to be open before a script is started.
+
 ## 1.1.0 - 2026-12-10
 
 ### ArchiveExport.ps1 1.1.0

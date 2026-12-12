@@ -14,3 +14,6 @@ checks.txt
 # Local scratch
 *.tmp
 *.bak
+
+# Local settings (profile name, paths)
+OutlookArchiveExport.settings.psd1

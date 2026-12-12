@@ -29,6 +29,19 @@
 .PARAMETER OutDir
     Output folder. Windows environment variables are allowed.
 
+.PARAMETER OutlookProfile
+    Outlook profile to use, e.g. a profile without Cached Exchange Mode for the primary mailbox.
+    If Outlook is not running, the script starts it in the background with this profile and closes
+    it again at the end. If Outlook is already running with another profile, the script stops:
+    Outlook runs only once and cannot switch profiles. Default: OutlookProfile in the settings
+    file, otherwise the running or default profile.
+
+.PARAMETER SettingsFile
+    Settings file with the default -OutlookProfile (OutDir and SkipFolder there are
+    used by ArchiveExport.ps1 only). Default:
+    OutlookArchiveExport.settings.psd1 next to the script, if it exists (it is optional; see
+    OutlookArchiveExport.settings.example.psd1). Values given on the command line override it.
+
 .PARAMETER TestPst
     Also test creating a PST file: an empty PST is added to the Outlook profile, removed again at
     once and deleted. Without this switch the Outlook profile is not touched.
@@ -39,8 +52,8 @@
     .\ArchiveInventory.ps1 -TestPst
 
 .NOTES
-    Version 0.1.3. Run in a normal PowerShell window (not as Administrator) while classic Outlook
-    is open.
+    Version 0.2.0. Run in a normal PowerShell window (not as Administrator). If Outlook is not
+    running, it is started in the background.
 
     Requirements:
       - Windows with classic Outlook (Microsoft 365 Apps / Outlook 2016 or later) and a configured
@@ -54,13 +67,16 @@
 param(
     [string]$StoreName,
     [string]$OutDir,
-    [switch]$TestPst
+    [switch]$TestPst,
+    [string]$OutlookProfile,
+    [string]$SettingsFile
 )
 
 Set-StrictMode -Version Latest
+$script:Bound = @($PSBoundParameters.Keys)
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '0.1.3'
+$script:Version = '0.2.0'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -88,6 +104,12 @@ $script:StoreTypes = @{ 0 = 'PrimaryExchangeMailbox'; 1 = 'ExchangeMailbox'; 2 =
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+function Write-Log {
+    # Used by the shared Outlook and settings functions.
+    param([string]$Message, [string]$Level = 'INFO')
+    Write-Check $Message $Level
+}
+
 function Write-Check {
     param([string]$Message, [ValidateSet('INFO', 'OK', 'WARN', 'FAIL', 'STEP')][string]$Level = 'INFO')
     $color = switch ($Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'FAIL' { 'Red' } 'STEP' { 'Cyan' } default { 'Gray' } }
@@ -136,28 +158,78 @@ function Get-HResults {
 # ---------------------------------------------------------------------------
 # Outlook
 # ---------------------------------------------------------------------------
+function Get-OutlookProfiles {
+    $key = 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Profiles'
+    if (-not (Test-Path -LiteralPath $key)) { return @() }
+    return @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+}
+
 function Connect-Outlook {
-    Write-Check 'Connecting to Outlook ...' 'STEP'
-    try {
-        $app = New-Object -ComObject Outlook.Application
-    } catch {
-        $hr = @(Get-HResults $_)
-        if ($hr -contains -2146959355 -or $_.Exception.Message -match '80080005') {
-            throw "Outlook could not be reached (0x80080005): PowerShell probably runs as Administrator while Outlook runs as a normal user. Start PowerShell normally."
+    # Connects to Outlook. If Outlook is not running, it is started in the background with -OutlookProfile
+    # (or the default profile). If it is already running, its profile is used; with -OutlookProfile
+    # it must be that profile, since Outlook runs only once and cannot switch profiles.
+    param([string]$ProfileName)
+    Write-Log 'Connecting to Outlook ...' 'STEP'
+    $running = @(Get-Process -Name 'OUTLOOK' -ErrorAction SilentlyContinue).Count -gt 0
+    if ($ProfileName -and -not $running) {
+        $profiles = @(Get-OutlookProfiles)
+        if ($profiles.Count -gt 0 -and $profiles -notcontains $ProfileName) {
+            throw ("Outlook profile '{0}' does not exist. Profiles: {1}" -f $ProfileName, ($profiles -join ', '))
         }
-        if ($hr -contains -2147221164 -or $_.Exception.Message -match '80040154') {
-            throw "Outlook COM is not available (0x80040154): classic Outlook is needed; New Outlook does not support automation."
-        }
+    }
+    try { $app = New-Object -ComObject Outlook.Application }
+    catch {
+        if ($_.Exception.Message -match '80080005') { throw 'Outlook could not be reached (0x80080005): start PowerShell normally, not as Administrator.' }
+        if ($_.Exception.Message -match '80040154') { throw 'Outlook COM is not available (0x80040154): classic Outlook is needed.' }
         throw
     }
     $ns = $app.GetNamespace('MAPI')
-    try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
-    Write-Check ('Outlook {0}, profile "{1}", signed in as {2}.' -f $app.Version, $ns.CurrentProfileName, $ns.CurrentUser.Name) 'OK'
-    try {
-        $mode = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Preferences' -ErrorAction Stop).UseNewOutlook
-        if ($mode -eq 1) { Write-Check 'The "New Outlook" switch is on in the registry; classic Outlook still answered COM.' 'WARN' }
-    } catch { }
-    return @{ App = $app; Ns = $ns }
+    if ($ProfileName -and -not $running) {
+        Write-Log ('Outlook is not running; starting it in the background with profile "{0}" (this can take a minute) ...' -f $ProfileName) 'INFO'
+        $ns.Logon($ProfileName, [Type]::Missing, $false, $true)
+    } else {
+        try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
+    }
+    $current = [string]$ns.CurrentProfileName
+    if ($ProfileName -and $current -ne $ProfileName) {
+        Clear-ComObject $ns; Clear-ComObject $app
+        throw ('Outlook is running with profile "{0}", not "{1}". Close Outlook (the script then starts it with "{1}") or start it with that profile: outlook.exe /profile "{1}"' -f $current, $ProfileName)
+    }
+    Write-Log ('Outlook {0}, profile "{1}"{2}.' -f $app.Version, $current, $(if ($running) { '' } else { ', started by this script' })) 'OK'
+    return @{ App = $app; Ns = $ns; Started = (-not $running) }
+}
+
+function Disconnect-Outlook {
+    # Releases Outlook. Outlook started by this script is closed again unless a window of it was opened
+    # in the meantime, so a later normal start of Outlook uses the default profile.
+    param($Ol)
+    if ($null -eq $Ol) { return }
+    if ($Ol.Started) {
+        try {
+            if ([int]$Ol.App.Explorers.Count -eq 0 -and [int]$Ol.App.Inspectors.Count -eq 0) {
+                $Ol.App.Quit()
+                Write-Log 'Outlook, started by this script, was closed.' 'INFO'
+            }
+        } catch { }
+    }
+    Clear-ComObject $Ol.Ns; Clear-ComObject $Ol.App
+}
+
+function Read-ScriptSettings {
+    # OutlookArchiveExport.settings.psd1 next to the script (or -SettingsFile): OutlookProfile, OutDir,
+    # SkipFolder. Values given on the command line override it. The file is optional.
+    $path = if ($SettingsFile) { $SettingsFile } else { Join-Path $script:ScriptDir 'OutlookArchiveExport.settings.psd1' }
+    if (-not (Test-Path -LiteralPath $path)) {
+        if ($SettingsFile) { throw ('Settings file not found: {0}' -f $SettingsFile) }
+        return @{}
+    }
+    try { $data = Import-PowerShellDataFile -LiteralPath $path }
+    catch { throw ('The settings file {0} could not be read: {1}' -f $path, $_.Exception.Message) }
+    foreach ($k in @($data.Keys)) {
+        if (@('OutlookProfile', 'OutDir', 'SkipFolder') -notcontains $k) { Write-Log ("Unknown setting '{0}' in {1} is ignored." -f $k, (Split-Path $path -Leaf)) 'WARN' }
+    }
+    $data['Path'] = $path
+    return $data
 }
 
 function Get-StoreList {
@@ -394,7 +466,10 @@ try {
     Write-Check ('ArchiveInventory {0}, PowerShell {1}, output: {2}' -f $script:Version, $PSVersionTable.PSVersion, $OutDir) 'STEP'
     if (Test-IsAdmin) { Write-Check 'PowerShell runs as Administrator; Outlook COM may fail with 0x80080005.' 'WARN' }
 
-    $ol = Connect-Outlook
+    $settings = Read-ScriptSettings
+    if ($script:Bound -notcontains 'OutlookProfile' -and $settings['OutlookProfile']) { $OutlookProfile = [string]$settings['OutlookProfile'] }
+    if ($settings['Path']) { Write-Check ('Settings: {0}' -f $settings['Path']) 'INFO' }
+    $ol = Connect-Outlook -ProfileName $OutlookProfile
     $ns = $ol.Ns
 
     $stores = @(Get-StoreList -Ns $ns)
@@ -476,7 +551,7 @@ try {
     exit 1
 } finally {
     if ($null -ne $ol) {
-        Clear-ComObject $ol.Ns; Clear-ComObject $ol.App
+        Disconnect-Outlook $ol
         [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers()
     }
 }
