@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.2 - 2026-12-16
+
+### ArchiveExport.ps1 1.2.2
+
+- Fix: the time estimate failed with "Value was either too large or too small for an Int32"
+  after every batch when more than 2 GB were to be copied (Windows PowerShell 5.1 and
+  PowerShell 7). Each folder then stopped after three batches and was reported incomplete.
+  Items already copied were not duplicated; running the same command again copies the rest.
+
+## 1.2.1 - 2026-12-16
+
+### ArchiveExport.ps1 1.2.1
+
+- The PST files are created and opened in Outlook before the separate MAPI session starts, so
+  the Outlook profile is not changed while that session uses it. (A run in PowerShell ISE had
+  stopped at creating the first PST; the cause is not certain.)
+- Stops with an explanation if a group policy forbids PST files (DisablePST, PSTDisableGrow).
+- Warns when run in PowerShell ISE, which does not show the progress bar.
+
 ## 1.2.0 - 2026-12-12
 
 ### ArchiveExport.ps1 1.2.0, ArchiveInventory.ps1 0.2.0

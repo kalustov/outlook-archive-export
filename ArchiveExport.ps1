@@ -111,7 +111,7 @@
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 1.2.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 1.2.2. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit). If Outlook is not running, it is started in the background. The
     script keeps Windows from sleeping, but not from closing the lid; if it is interrupted, run the
     same command again.
@@ -149,7 +149,7 @@ Set-StrictMode -Version Latest
 $script:Bound = @($PSBoundParameters.Keys)
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '1.2.0'
+$script:Version = '1.2.2'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -774,6 +774,22 @@ function Open-TargetPst {
     return [pscustomobject]@{ Label = $Target.Label; Path = $path; StoreId = [string]$store.StoreID; Store = $store; Folders = @{} }
 }
 
+function Test-PstPolicy {
+    # Stops with an explanation if a group policy forbids creating or filling PST files.
+    foreach ($root in @('HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook', 'HKLM:\SOFTWARE\Policies\Microsoft\Office\16.0\Outlook')) {
+        foreach ($sub in @('', '\PST')) {
+            $props = $null
+            try { $props = Get-ItemProperty -LiteralPath ($root + $sub) -ErrorAction Stop } catch { continue }
+            foreach ($name in @('DisablePST', 'PSTDisableGrow')) {
+                $v = $props.PSObject.Properties[$name]
+                if ($null -ne $v -and [string]$v.Value -ne '0') {
+                    throw ('A group policy forbids PST files on this computer ({0}{1}\{2} = {3}); ask IT, the export cannot write PST files here.' -f $root, $sub, $name, $v.Value)
+                }
+            }
+        }
+    }
+}
+
 function Find-StoreByPath {
     param($Ns, [string]$Path)
     $hit = $null
@@ -916,7 +932,7 @@ function Copy-FolderYear {
                     $rate = if ($elapsed -gt 0) { $Counter.Done / $elapsed } else { 0 }
                     # remaining time by data volume: small items are copied much faster than mail with attachments
                     $byteRate = if ($elapsed -gt 0) { $Counter.Bytes / $elapsed } else { 0 }
-                    $eta = if ($byteRate -gt 0) { [TimeSpan]::FromSeconds([Math]::Max(0, $Counter.TotalBytes - $Counter.Bytes) / $byteRate) } else { [TimeSpan]::Zero }
+                    $eta = if ($byteRate -gt 0) { [TimeSpan]::FromSeconds([Math]::Max([double]0, [double]$Counter.TotalBytes - [double]$Counter.Bytes) / $byteRate) } else { [TimeSpan]::Zero }
                     Write-Progress -Activity ('Copying {0} to {1}' -f $Folder.Path, (Split-Path $Pst.Path -Leaf)) `
                         -Status ('{0} of {1} item(s), {2}, {3:N1} items/s, about {4:hh\:mm} left' -f $Counter.Done, $Counter.Total, (Format-Size $Counter.Bytes), $rate, $eta) `
                         -PercentComplete ([int](100 * [Math]::Min($Counter.Done, $Counter.Total) / [Math]::Max($Counter.Total, 1)))
@@ -966,6 +982,7 @@ try {
     $what = if ($Contacts) { '-Contacts' } else { '-Year {0}{1}' -f ($Year -join ','), $(if ($Combine) { ' -Combine' } else { '' }) }
     Write-Log ('ArchiveExport {0}, PowerShell {1}, {2}, output {3}' -f $script:Version, $PSVersionTable.PSVersion, $what, $OutDir) 'STEP'
     if ($settings['Path']) { Write-Log ('Settings: {0}' -f $settings['Path']) 'INFO' }
+    if ($Host.Name -match 'ISE') { Write-Log 'Running in PowerShell ISE: the progress bar is not shown there; a normal PowerShell window is recommended.' 'WARN' }
     $script:KeepAwakeWarned = $false
     Set-KeepAwake $true
     if (-not $AllowSleep -and -not $script:KeepAwakeWarned) { Write-Log 'The computer is kept awake until the script ends (the display can turn off; -AllowSleep turns this off).' 'INFO' }
@@ -1042,6 +1059,17 @@ try {
     }
 
     # ---- Copy, target by target ----
+    # The PST files are created and opened in Outlook before the separate MAPI session is opened,
+    # so the Outlook profile is not changed while that session uses it.
+    Test-PstPolicy
+    $pstByLabel = @{}
+    foreach ($s in $summary) {
+        if ($s.Items -eq 0) { continue }
+        Write-Log ('Opening {0} in Outlook ...' -f $s.File) 'INFO'
+        $p = Open-TargetPst -Ns $ns -Target $s.Target
+        $pstList += $p
+        $pstByLabel[$s.Target.Label] = $p
+    }
     Reset-Mapi
     Write-Log ('MAPI session opened on profile "{0}".' -f $script:ProfileName) 'OK'
     $counter = @{ Done = 0; Copied = 0; Bytes = [long]0; TotalBytes = [long](($summary | Measure-Object Bytes -Sum).Sum); Total = [int](($summary | Measure-Object Items -Sum).Sum); Watch = [System.Diagnostics.Stopwatch]::StartNew() }
@@ -1050,8 +1078,7 @@ try {
         $t = $s.Target
         if ($s.Items -eq 0) { Write-Log ('{0}: no items, skipped.' -f $s.File) 'INFO'; continue }
         Write-Log ('{0}: {1} item(s), {2} in {3} folder(s)' -f $s.File, $s.Items, $s.Size, $s.Folders) 'STEP'
-        $pst = Open-TargetPst -Ns $ns -Target $t
-        $pstList += $pst
+        $pst = $pstByLabel[$t.Label]
         $journalFile = Join-Path $OutDir ('{0}_{1}.nokey.txt' -f $FilePrefix, $t.Label)
         $journal = @{}
         if (Test-Path -LiteralPath $journalFile) { foreach ($l in [System.IO.File]::ReadAllLines($journalFile)) { if ($l.Trim()) { $journal[$l.Trim()] = $true } } }
