@@ -131,13 +131,63 @@ copy `OutlookArchiveExport.settings.example.psd1` and fill in `OutlookProfile`, 
 `SkipFolder`. Values given on the command line override the file; `-SettingsFile` points to
 another file. The settings file is listed in `.gitignore`.
 
+## Regular maintenance
+
+An archive keeps changing after the first export: the retention policy moves older mail from the
+mailbox into the archive, and mail can also be moved there by hand. Two routine runs keep the PST
+files complete. Both only add items that are missing; nothing already in a PST is copied again.
+Use the same `-StoreName` and `-OutDir` (or settings file) as for the first export.
+
+### Once a year, in mid-January: export the year the policy has completed
+
+The archive policy moves mail older than a fixed period (here: 3 years, so on 2026-12-09 the
+archive held mail up to 2023-12-08). Shortly after the turn of the year the oldest year still in
+the mailbox has been moved completely. Export (or top up) that year:
+
+```powershell
+# January 2027: 2023 is now complete in the archive (Archive_2023.pst exists, so it is topped up)
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2023
+# January 2028: 2024, and so on
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2024
+```
+
+The year is complete when the plan no longer warns "the archive holds mail only up to ...".
+Wait a week or two after New Year's Day: the policy runs about once a week, not at midnight.
+Check `Archive_<year>.check.csv` afterwards (all folders `OK`).
+
+### Once a quarter: pick up mail moved into the archive by hand
+
+Mail of recent years can be moved into the archive manually (for example with the Archive button
+or a move rule). The policy does not do this, so those items are not in any year file yet. First
+look whether there are any:
+
+```powershell
+# Years after the last complete one, up to the current year
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2024-2026 -PlanOnly
+```
+
+If the plan shows items for these years, copy them into one small combined file,
+`Archive_2024-2026.pst`. Running the same command next quarter adds only the new items:
+
+```powershell
+.\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 2024-2026 -Combine
+```
+
+After the January run the range moves on (in 2027: `-Year 2025-2027`), which starts a new combined
+file. The year that has just been exported on its own now holds its manually archived items too,
+so the old combined file can be deleted once the new one has been checked.
+
+Contacts have no year: when contacts have changed, refresh `<prefix>_Contacts.pst` with
+`-Contacts` (see [Contacts](#contacts)).
+
 ## Notes
 
 - Keep the PST files on a **local disk**, not in a OneDrive folder.
 - The default PST size limit is 50 GB; the plan warns if a file would come close to it.
 - An archive usually receives items from the mailbox by a retention policy (for example, mail
   older than 3 years). The most recent year in the archive is therefore incomplete; the export
-  warns about it, and the year can be exported again later to add the new items.
+  warns about it, and the year can be exported again later to add the new items (see
+  [Regular maintenance](#regular-maintenance)).
 - Mail is personal data. Treat the PST files accordingly.
 
 ## License

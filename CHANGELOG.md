@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- README: "Regular maintenance" section with the yearly January export of the year the archive
+  policy has completed and the quarterly `-PlanOnly` check for mail moved into the archive by hand
+  (topped up in a small `-Combine` file).
+
 ## 1.2.2 - 2026-12-16
 
 ### ArchiveExport.ps1 1.2.2
