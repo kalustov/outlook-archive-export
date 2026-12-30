@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- README: rewritten for new users: what the scripts are for, an example of the output, a
+  step-by-step quick start and a troubleshooting section.
 - README: "Regular maintenance" section with the yearly January export of the year the archive
   policy has completed and the quarterly `-PlanOnly` check for mail moved into the archive by hand
   (topped up in a small `-Combine` file).
