@@ -1,13 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- README: rewritten for new users: what the scripts are for, an example of the output, a
-  step-by-step quick start and a troubleshooting section.
-- README: "Regular maintenance" section with the yearly January export of the year the archive
-  policy has completed and the quarterly `-PlanOnly` check for mail moved into the archive by hand
-  (topped up in a small `-Combine` file).
-
 ## 1.2.2 - 2026-12-16
 
 ### ArchiveExport.ps1 1.2.2
@@ -16,6 +8,14 @@
   after every batch when more than 2 GB were to be copied (Windows PowerShell 5.1 and
   PowerShell 7). Each folder then stopped after three batches and was reported incomplete.
   Items already copied were not duplicated; running the same command again copies the rest.
+
+### Documentation
+
+- README: rewritten for new users: what the scripts are for, an example of the output, a
+  step-by-step quick start and a troubleshooting section.
+- README: "Regular maintenance" section with the yearly January export of the year the archive
+  policy has completed and the quarterly `-PlanOnly` check for mail moved into the archive by hand
+  (topped up in a small `-Combine` file).
 
 ## 1.2.1 - 2026-12-16
 
