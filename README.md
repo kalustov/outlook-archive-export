@@ -57,6 +57,11 @@ PS> .\ArchiveExport.ps1 -StoreName 'Online Archive - name@example.org' -Year 201
 [OK  ] All requested years are complete (18000 item(s) copied in this run).
 ```
 
+The result of a full export: the archive with one PST per year (the early years combined in one
+file), the primary mailbox, the contacts, and a check file for each PST:
+
+![Export folder in File Explorer with one PST and one check file per year](docs/images/export-folder.png)
+
 ## Requirements
 
 - Windows with **classic Outlook** (Microsoft 365 Apps or Outlook 2016 or later) and a configured
