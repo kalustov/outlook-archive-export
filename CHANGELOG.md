@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- README: section on viewing the PST files without Outlook (STViewer).
+
 ## 1.2.2 - 2026-12-16
 
 ### ArchiveExport.ps1 1.2.2

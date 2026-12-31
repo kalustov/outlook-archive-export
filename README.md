@@ -250,6 +250,19 @@ so the old combined file can be deleted once the new one has been checked.
 Contacts have no year: when contacts have changed, refresh `<prefix>_Contacts.pst` with
 `-Contacts` (see [Contacts](#contacts)).
 
+## Viewing the PST files without Outlook
+
+Outlook opens the PST files directly (File > Open & Export > Open Outlook Data File). To read and
+search them without Outlook, try [STViewer](https://github.com/RandyAybar/STViewer), a free
+open-source viewer for Windows, macOS and Linux. It searches all the archives you add at once,
+including the text of attachments, so it works well with one PST per year.
+
+- The installers are not signed, so Windows SmartScreen shows a warning.
+- The search index contains the text of your mail. On Windows it is stored in
+  `%LOCALAPPDATA%\STViewer`; protect it like the PST files.
+
+STViewer is a separate project and is not connected with these scripts.
+
 ## Troubleshooting
 
 | Problem | What to do |
