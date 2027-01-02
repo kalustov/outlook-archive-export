@@ -32,8 +32,9 @@
 .PARAMETER OutlookProfile
     Outlook profile to use, e.g. a profile without Cached Exchange Mode for the primary mailbox.
     If Outlook is not running, the script starts it in the background with this profile and closes
-    it again at the end. If Outlook is already running with another profile, the script stops:
-    Outlook runs only once and cannot switch profiles. Default: OutlookProfile in the settings
+    it again at the end. If Outlook is already running with another profile, that profile is used
+    and a warning is shown: Outlook runs only once and cannot switch profiles. Any profile that
+    shows the archive will do for an online archive. Default: OutlookProfile in the settings
     file, otherwise the running or default profile.
 
 .PARAMETER SettingsFile
@@ -201,8 +202,9 @@ function Invoke-OutlookCall {
 
 function Connect-Outlook {
     # Connects to Outlook. If Outlook is not running, it is started in the background with -OutlookProfile
-    # (or the default profile). If it is already running, its profile is used; with -OutlookProfile
-    # it must be that profile, since Outlook runs only once and cannot switch profiles.
+    # (or the default profile). If it is already running, its profile is used, even if -OutlookProfile
+    # names another one: Outlook runs only once and cannot switch profiles. An online archive is the same
+    # in every profile; for the primary mailbox the caller checks Cached Exchange Mode.
     param([string]$ProfileName)
     Write-Log 'Connecting to Outlook ...' 'STEP'
     $running = @(Get-Process -Name 'OUTLOOK' -ErrorAction SilentlyContinue).Count -gt 0
@@ -233,11 +235,19 @@ function Connect-Outlook {
     $current = [string](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $ns 'CurrentProfileName' })
     Invoke-OutlookCall -Watch $watch -Call { Clear-ComObject (Get-OutlookProperty $ns 'Stores') }   # the mailbox list is ready, too
     if ($ProfileName -and $current -ne $ProfileName) {
-        Clear-ComObject $ns; Clear-ComObject $app
-        throw ('Outlook is running with profile "{0}", not "{1}". Close Outlook (the script then starts it with "{1}") or start it with that profile: outlook.exe /profile "{1}"' -f $current, $ProfileName)
+        Write-Log ('Outlook is running with profile "{0}", not "{1}"; profile "{0}" is used. This does not matter for an online archive.' -f $current, $ProfileName) 'WARN'
     }
     Write-Log ('Outlook {0}, profile "{1}"{2}.' -f $app.Version, $current, $(if ($running) { '' } else { ', started by this script' })) 'OK'
-    return @{ App = $app; Ns = $ns; Started = (-not $running) }
+    return @{ App = $app; Ns = $ns; Started = (-not $running); Profile = $current }
+}
+
+function Get-ProfileHint {
+    # For "store not found": the profile in use and the other Outlook profiles.
+    param([string]$Current)
+    $other = @(Get-OutlookProfiles | Where-Object { $_ -ne $Current })
+    $text = 'Outlook profile in use: "{0}".' -f $Current
+    if ($other.Count) { $text += ' Other profiles: {0}. To use one of them, close Outlook and give its name with -OutlookProfile.' -f ($other -join ', ') }
+    return $text
 }
 
 function Disconnect-Outlook {
@@ -278,8 +288,8 @@ function Get-StoreList {
     $list = @()
     foreach ($s in $Ns.Stores) {
         $type = -1; $cached = $null; $file = ''
-        try { $type = [int]$s.ExchangeStoreType } catch { }
-        try { $cached = [bool]$s.IsCachedExchange } catch { }
+        try { $type = [int](Get-OutlookProperty $s 'ExchangeStoreType') } catch { }
+        try { $cached = [bool](Get-OutlookProperty $s 'IsCachedExchange') } catch { }
         try { $file = [string]$s.FilePath } catch { }
         $list += [pscustomobject]@{
             DisplayName = [string]$s.DisplayName
@@ -303,7 +313,7 @@ function Select-ArchiveStore {
     }
     if ($c.Count -eq 1) { return $c[0] }
     if ($c.Count -eq 0) {
-        throw ('No archive store found{0}. Use -StoreName with one of the names listed above.' -f $(if ($StoreName) { " for '$StoreName'" } else { '' }))
+        throw ('No archive store found{0}. Use -StoreName with one of the names listed above. {1}' -f $(if ($StoreName) { " for '$StoreName'" } else { '' }), (Get-ProfileHint $script:ProfileName))
     }
     for ($i = 0; $i -lt $c.Count; $i++) { Write-Host ('  [{0}] {1}' -f ($i + 1), $c[$i].DisplayName) }
     while ($true) {
@@ -512,6 +522,7 @@ try {
     if ($settings['Path']) { Write-Check ('Settings: {0}' -f $settings['Path']) 'INFO' }
     $ol = Connect-Outlook -ProfileName $OutlookProfile
     $ns = $ol.Ns
+    $script:ProfileName = $ol.Profile
 
     $stores = @(Get-StoreList -Ns $ns)
     Write-Check 'Stores in the Outlook profile:' 'STEP'
@@ -520,6 +531,9 @@ try {
 
     $arch = Select-ArchiveStore -Stores $stores
     Write-Check ('Archive store: {0} ({1}, cached={2})' -f $arch.DisplayName, $arch.Type, $arch.Cached) 'OK'
+    if ($arch.Cached -or ($null -eq $arch.Cached -and @(-1, 0) -contains $arch.TypeId)) {
+        Write-Check 'This store is (or may be) in Cached Exchange Mode: Outlook shows only the cached part, so the counts can be too low. Close Outlook and use -OutlookProfile with a profile without Cached Exchange Mode.' 'WARN'
+    }
 
     Write-Check 'Reading the folder tree (items are not opened) ...' 'STEP'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()

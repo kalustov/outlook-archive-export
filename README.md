@@ -182,7 +182,11 @@ a message. Create a second Outlook profile without Cached Exchange Mode (Control
 Show Profiles > Add), pass it with `-OutlookProfile` and use `-FilePrefix` so the files are not
 mixed with those of the archive. Close Outlook first: the script then starts it in the background
 with that profile and closes it at the end. (Outlook runs only once, so it cannot use another
-profile while it is open with your normal one.)
+profile while it is open with your normal one. If it is open, the script uses the open profile and
+stops if the mailbox is cached there.)
+
+An online archive is never cached, so for the archive any profile that shows it will do, and
+`-OutlookProfile` is not needed.
 
 ```powershell
 .\ArchiveInventory.ps1 -StoreName 'name@example.org' -OutlookProfile 'Online'
@@ -272,7 +276,7 @@ STViewer is a separate project and is not connected with these scripts.
 | "Outlook could not be reached (0x80080005)" | PowerShell is running as Administrator. Open it normally. |
 | "classic Outlook is needed" | Only New Outlook is installed, or classic Outlook is not set up. |
 | "Extended MAPI needs the same bitness" | Use 64-bit PowerShell with 64-bit Office, and 32-bit with 32-bit. |
-| "matches 0 stores" | Copy the exact store name from the output of `ArchiveInventory.ps1`. |
+| "matches 0 stores" | Copy the exact store name from the output of `ArchiveInventory.ps1`. If the store is missing from the list in the message, it belongs to another Outlook profile: close Outlook and name that profile with `-OutlookProfile`. |
 | "is opened in Cached Exchange Mode" | See [Primary mailbox](#primary-mailbox). |
 | The run stopped, or some folders are incomplete | Run the same command again. Only missing items are copied. |
 

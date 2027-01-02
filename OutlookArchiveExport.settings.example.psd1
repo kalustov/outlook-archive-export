@@ -4,7 +4,7 @@
 @{
     # Outlook profile to use, e.g. a profile without Cached Exchange Mode for the primary mailbox.
     # If Outlook is not running, the scripts start it in the background with this profile and
-    # close it at the end; if Outlook is running with another profile, they stop.
+    # close it at the end; if Outlook is running with another profile, they use that one and warn.
     # Empty = the running or default profile.
     OutlookProfile = ''
 

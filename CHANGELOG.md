@@ -9,6 +9,13 @@
   and then stop with an explanation.
 - ArchiveExport.ps1 and ArchiveInventory.ps1 also say that they start Outlook in the background
   when no profile is given.
+- If Outlook is already running with another profile than `-OutlookProfile` or the settings file
+  name, ArchiveExport.ps1 and ArchiveInventory.ps1 use the running profile and warn instead of
+  stopping: an online archive is the same in every profile.
+- ArchiveExport.ps1 still stops if the mailbox is in Cached Exchange Mode, and now also if Outlook
+  does not say whether the primary mailbox is cached. ArchiveInventory.ps1 warns in both cases.
+- If the store is not found, the message names the profile in use, the other profiles and, in
+  ArchiveExport.ps1, the stores of the profile.
 
 ### Documentation
 
