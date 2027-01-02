@@ -153,6 +153,24 @@ separately into one file, `<prefix>_Contacts.pst`, with `-Contacts` (instead of 
 Running it again adds new contacts only; for a fresh copy of changed contacts, delete the file
 and run it again.
 
+The same run also writes the contacts to a table, `<prefix>_Contacts.csv`, which can be read
+without Outlook:
+
+- One row per contact, with the contact folder in the `Folder` column. A contact group is one row
+  with `Group` in the `Type` column and its members in the `Members` column.
+- Internal Exchange addresses of colleagues are replaced by their normal e-mail addresses. If the
+  address book no longer knows an address, it is kept as it is (`/o=...`) and the script says so.
+- The table is written anew in every run and shows the contacts as they are now, so do not edit
+  it in place.
+- The PST remains the complete copy: pictures, attachments, the formatting of notes and some
+  rarely used fields are not in the table.
+
+To see phone numbers correctly in Excel, do not double-click the file: Excel then drops the `+` and
+leading zeros. Use **Data > From Text/CSV** in an empty workbook and choose **Do not detect data
+types**. The file is UTF-8 and uses the list separator of your Windows regional settings (a
+semicolon in many countries). The column names are those of Outlook's own CSV export; a program that
+expects commas, such as Google Contacts, may need the separator changed first.
+
 ### Skipped folders
 
 Deleted Items, Junk Email, Sync Issues and Outbox (recognised by type, in any language) and
@@ -251,8 +269,8 @@ After the January run the range moves on (in 2027: `-Year 2025-2027`), which sta
 file. The year that has just been exported on its own now holds its manually archived items too,
 so the old combined file can be deleted once the new one has been checked.
 
-Contacts have no year: when contacts have changed, refresh `<prefix>_Contacts.pst` with
-`-Contacts` (see [Contacts](#contacts)).
+Contacts have no year: when contacts have changed, refresh `<prefix>_Contacts.pst` and
+`<prefix>_Contacts.csv` with `-Contacts` (see [Contacts](#contacts)).
 
 ## Viewing the PST files without Outlook
 
@@ -278,6 +296,7 @@ STViewer is a separate project and is not connected with these scripts.
 | "Extended MAPI needs the same bitness" | Use 64-bit PowerShell with 64-bit Office, and 32-bit with 32-bit. |
 | "matches 0 stores" | Copy the exact store name from the output of `ArchiveInventory.ps1`. If the store is missing from the list in the message, it belongs to another Outlook profile: close Outlook and name that profile with `-OutlookProfile`. |
 | "is opened in Cached Exchange Mode" | See [Primary mailbox](#primary-mailbox). |
+| "Outlook denied access to the contact data" | Outlook protects addresses from other programs when Windows reports no up-to-date antivirus program. Check the antivirus status, or answer the question in Outlook with Allow, and run the same command again. Only the contacts table (CSV) is affected, not the PST. |
 | The run stopped, or some folders are incomplete | Run the same command again. Only missing items are copied. |
 
 For anything else, [open an issue](https://github.com/kalustov/outlook-archive-export/issues) with

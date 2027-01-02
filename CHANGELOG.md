@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 - 2027-01-02
+
+### ArchiveExport.ps1 1.3.0
+
+- `-Contacts` also writes the contacts to a table, `<prefix>_Contacts.csv`, which can be read
+  without Outlook: one row per contact or contact group, with the folder, normal e-mail addresses
+  instead of internal Exchange ones, and the members of groups. The PST is made as before and
+  remains the complete copy. The table is written anew in every run.
+
+### Documentation
+
+- README: the contacts table and how to open it in Excel without losing the `+` of phone numbers.
+
 ## 1.2.3 - 2027-01-02
 
 ### ArchiveExport.ps1 1.2.3, ArchiveInventory.ps1 0.2.1, ExportPilot.ps1 0.1.4

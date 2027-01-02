@@ -40,6 +40,9 @@
     contact folders are left out of the year files, since a contact has no meaningful year.
     Running it again adds new contacts only; a contact changed later keeps its old version in the
     PST, so for a fresh copy delete <FilePrefix>_Contacts.pst and run it again.
+    The contacts are also written to a table, <FilePrefix>_Contacts.csv, which can be read without
+    Outlook. It is written anew in every run and shows the contacts as they are now. The PST is the
+    complete copy: pictures, attachments, formatting and rarely used fields are not in the table.
 
 .PARAMETER Combine
     Put all requested years into one PST: Archive_<first>-<last>.pst, or Archive_upto<year>.pst
@@ -102,7 +105,8 @@
     Everything up to and including 2015 in one file, Archive_upto2015.pst.
 .EXAMPLE
     .\ArchiveExport.ps1 -StoreName 'name@example.org' -Contacts -FilePrefix Mailbox
-    All contact folders of the mailbox in one file, Mailbox_Contacts.pst.
+    All contact folders of the mailbox in one file, Mailbox_Contacts.pst, and as a table,
+    Mailbox_Contacts.csv.
 .EXAMPLE
     .\ArchiveExport.ps1 -StoreName 'name@example.org' -Year 2024-2026 -FilePrefix Mailbox -OutlookProfile 'Online'
     The primary mailbox through a profile without Cached Exchange Mode; close Outlook first, or
@@ -112,7 +116,7 @@
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 1.2.3. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 1.3.0. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit). If Outlook is not running, it is started in the background. The
     script keeps Windows from sleeping, but not from closing the lid; if it is interrupted, run the
     same command again.
@@ -150,7 +154,7 @@ Set-StrictMode -Version Latest
 $script:Bound = @($PSBoundParameters.Keys)
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '1.2.3'
+$script:Version = '1.3.0'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -186,6 +190,40 @@ $script:Tag = [ordered]@{
 }
 $script:FolderTypeForAdd = @{ 0 = 6; 1 = 9; 2 = 10; 3 = 13; 4 = 11; 5 = 12 }   # DefaultItemType -> OlDefaultFolders for Folders.Add
 $script:ItemTypeNames = @{ 0 = 'Mail'; 1 = 'Calendar'; 2 = 'Contacts'; 3 = 'Tasks'; 4 = 'Journal'; 5 = 'Notes' }
+
+# Columns of the contacts table (-Contacts) and the Outlook property of each. The names are those of
+# Outlook's own CSV export, so other programs recognise them. Folder, Type, Display Name, the e-mail
+# columns, Members and Notes are added in ConvertTo-ContactRow.
+$script:ContactColumns = [ordered]@{
+    'Title' = 'Title'; 'First Name' = 'FirstName'; 'Middle Name' = 'MiddleName'
+    'Last Name' = 'LastName'; 'Suffix' = 'Suffix'; 'Nickname' = 'NickName'
+    'Company' = 'CompanyName'; 'Department' = 'Department'; 'Job Title' = 'JobTitle'
+    'Office Location' = 'OfficeLocation'
+    'Mobile Phone' = 'MobileTelephoneNumber'; 'Business Phone' = 'BusinessTelephoneNumber'
+    'Business Phone 2' = 'Business2TelephoneNumber'; 'Home Phone' = 'HomeTelephoneNumber'
+    'Home Phone 2' = 'Home2TelephoneNumber'; 'Other Phone' = 'OtherTelephoneNumber'
+    'Primary Phone' = 'PrimaryTelephoneNumber'; 'Company Main Phone' = 'CompanyMainTelephoneNumber'
+    'Business Fax' = 'BusinessFaxNumber'; 'Home Fax' = 'HomeFaxNumber'; 'Other Fax' = 'OtherFaxNumber'
+    "Assistant's Phone" = 'AssistantTelephoneNumber'; 'Callback' = 'CallbackTelephoneNumber'
+    'Car Phone' = 'CarTelephoneNumber'; 'Radio Phone' = 'RadioTelephoneNumber'; 'Pager' = 'PagerNumber'
+    'ISDN' = 'ISDNNumber'; 'Telex' = 'TelexNumber'; 'TTY/TDD Phone' = 'TTYTDDTelephoneNumber'
+    'IM Address' = 'IMAddress'; 'Web Page' = 'WebPage'
+    'Business Street' = 'BusinessAddressStreet'; 'Business City' = 'BusinessAddressCity'
+    'Business State' = 'BusinessAddressState'; 'Business Postal Code' = 'BusinessAddressPostalCode'
+    'Business Country/Region' = 'BusinessAddressCountry'
+    'Business Address PO Box' = 'BusinessAddressPostOfficeBox'
+    'Home Street' = 'HomeAddressStreet'; 'Home City' = 'HomeAddressCity'
+    'Home State' = 'HomeAddressState'; 'Home Postal Code' = 'HomeAddressPostalCode'
+    'Home Country/Region' = 'HomeAddressCountry'; 'Home Address PO Box' = 'HomeAddressPostOfficeBox'
+    'Other Street' = 'OtherAddressStreet'; 'Other City' = 'OtherAddressCity'
+    'Other State' = 'OtherAddressState'; 'Other Postal Code' = 'OtherAddressPostalCode'
+    'Other Country/Region' = 'OtherAddressCountry'; 'Other Address PO Box' = 'OtherAddressPostOfficeBox'
+    'Birthday' = 'Birthday'; 'Anniversary' = 'Anniversary'; 'Spouse' = 'Spouse'; 'Children' = 'Children'
+    "Manager's Name" = 'ManagerName'; "Assistant's Name" = 'AssistantName'; 'Profession' = 'Profession'
+    'Hobby' = 'Hobby'; 'Categories' = 'Categories'
+    'User 1' = 'User1'; 'User 2' = 'User2'; 'User 3' = 'User3'; 'User 4' = 'User4'
+    'Last Modified' = 'LastModificationTime'
+}
 
 $mapiSource = @'
 using System;
@@ -978,6 +1016,170 @@ function Get-PstKeys {
 }
 
 # ---------------------------------------------------------------------------
+# Contacts table (CSV, Outlook COM)
+# ---------------------------------------------------------------------------
+function Get-ContactText {
+    # A property of a contact as text; '' if it is empty or this kind of item does not have it.
+    # Stops if Outlook denies the access, so that a table without addresses is not taken for complete.
+    param($Object, [string]$Name)
+    try { $v = Get-OutlookProperty $Object $Name }
+    catch {
+        if (Test-OutlookBusy $_) { throw }
+        $hr = (Get-InnerException $_).HResult
+        # E_ABORT, E_ACCESSDENIED
+        if (@(-2147467260, -2147024891) -contains $hr) {
+            throw 'Outlook denied access to the contact data (Outlook Options > Trust Center > Programmatic Access). This happens when Windows reports no up-to-date antivirus program or the question in Outlook was answered with Deny.'
+        }
+        # unknown member (two COM codes and the .NET one): not a field of this kind of item
+        if (@(-2147352570, -2147352573, -2146233069) -notcontains $hr) { $script:ContactStats.Unread++ }
+        return ''
+    }
+    if ($null -eq $v -or $v -is [System.DBNull]) { return '' }
+    if ($v -is [datetime]) {
+        if ($v.Year -ge 4500) { return '' }   # 4501-01-01 = no date
+        $format = if ($Name -eq 'LastModificationTime') { 'yyyy-MM-dd HH:mm:ss' } else { 'yyyy-MM-dd' }
+        return $v.ToString($format, $script:Inv)
+    }
+    return ([string]$v).Trim()
+}
+
+function Get-EntrySmtp {
+    # SMTP address of an address book entry (person or distribution list), or ''.
+    param($Entry)
+    if ($null -eq $Entry) { return '' }
+    foreach ($method in @('GetExchangeUser', 'GetExchangeDistributionList')) {
+        $x = $null
+        try { $x = $Entry.$method(); if ($null -ne $x) { $smtp = [string]$x.PrimarySmtpAddress; if ($smtp) { return $smtp } } }
+        catch { if (Test-OutlookBusy $_) { throw } } finally { Clear-ComObject $x }
+    }
+    $pa = $null
+    try { $pa = $Entry.PropertyAccessor; return [string]$pa.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001F') }   # PR_SMTP_ADDRESS
+    catch { if (Test-OutlookBusy $_) { throw }; return '' } finally { Clear-ComObject $pa }
+}
+
+function Resolve-SmtpAddress {
+    # Turns an internal Exchange address (/o=.../cn=...) into the SMTP address; other addresses are
+    # returned as they are. $OriginalName is the text stored with the contact, often the SMTP address.
+    # An address that cannot be resolved (for example of a former colleague) is kept and counted.
+    param($Ns, [string]$Address, [string]$EntryId, [string]$OriginalName)
+    if ($Address -notmatch '^/o=') { return $Address }
+    $cache = $script:ContactStats.Smtp
+    if ($cache.ContainsKey($Address)) { return $cache[$Address] }
+    $smtp = ''
+    if ($EntryId) {
+        $entry = $null
+        try { $entry = $Ns.GetAddressEntryFromID($EntryId); $smtp = Get-EntrySmtp $entry }
+        catch { if (Test-OutlookBusy $_) { throw } } finally { Clear-ComObject $entry }
+    }
+    if (-not $smtp) {
+        # A lookup in the address book; the recipient object exists only in memory.
+        $recipient = $null; $entry = $null
+        try { $recipient = $Ns.CreateRecipient($Address); if ($recipient.Resolve()) { $entry = $recipient.AddressEntry; $smtp = Get-EntrySmtp $entry } }
+        catch { if (Test-OutlookBusy $_) { throw } } finally { Clear-ComObject $entry; Clear-ComObject $recipient }
+    }
+    if (-not $smtp -and $OriginalName -match '[^\s<>()"'';,]+@[^\s<>()"'';,]+') { $smtp = $Matches[0] }
+    if (-not $smtp) { $script:ContactStats.Unresolved++; $smtp = $Address }
+    $cache[$Address] = $smtp
+    return $smtp
+}
+
+function Get-GroupMembers {
+    # Members of a contact group as 'Name <address>; Name <address>'.
+    param($Ns, $Group)
+    $count = [int](Get-OutlookProperty $Group 'MemberCount')
+    $list = @(for ($i = 1; $i -le $count; $i++) {
+        $member = $null; $entry = $null
+        try {
+            $member = $Group.GetMember($i)
+            $name = Get-ContactText $member 'Name'
+            $address = Get-ContactText $member 'Address'
+            if ($address -match '^/o=') {
+                try { $entry = Get-OutlookProperty $member 'AddressEntry' } catch { if (Test-OutlookBusy $_) { throw } }
+                $smtp = Get-EntrySmtp $entry
+                $address = if ($smtp) { $smtp } else { Resolve-SmtpAddress -Ns $Ns -Address $address -EntryId '' -OriginalName $name }
+            }
+            if (-not $address -or $name -eq $address) { $name + $(if (-not $name) { $address }) } else { '{0} <{1}>' -f $name, $address }
+        } finally { Clear-ComObject $entry; Clear-ComObject $member }
+    })
+    return ($list -join '; ')
+}
+
+function ConvertTo-ContactRow {
+    # One contact or contact group as a row of the table. The item is only read, never saved.
+    param($Ns, $Item, [string]$FolderPath)
+    $class = [int](Get-OutlookProperty $Item 'Class')   # 40 = contact, 69 = contact group
+    $row = [ordered]@{ 'Folder' = $FolderPath }
+    $row['Type'] = switch ($class) { 40 { 'Contact' } 69 { 'Group' } default { Get-ContactText $Item 'MessageClass' } }
+    $name = ''
+    foreach ($p in @('FullName', 'DLName', 'FileAs', 'CompanyName', 'Subject')) { if (-not $name) { $name = Get-ContactText $Item $p } }
+    $row['Display Name'] = $name
+    foreach ($i in 1..3) {
+        $title = if ($i -eq 1) { 'E-mail' } else { 'E-mail {0}' -f $i }
+        $address = Get-ContactText $Item ('Email{0}Address' -f $i)
+        if ($address -match '^/o=') {
+            $original = ''; $pa = $null
+            try {
+                # PidLidEmail<n>OriginalDisplayName
+                $pa = $Item.PropertyAccessor
+                $original = [string]$pa.GetProperty('http://schemas.microsoft.com/mapi/id/{00062004-0000-0000-C000-000000000046}/' + @('8084001F', '8094001F', '80A4001F')[$i - 1])
+            } catch { if (Test-OutlookBusy $_) { throw } } finally { Clear-ComObject $pa }
+            $address = Resolve-SmtpAddress -Ns $Ns -Address $address -EntryId (Get-ContactText $Item ('Email{0}EntryID' -f $i)) -OriginalName $original
+        }
+        $row["$title Address"] = $address
+        $row["$title Display Name"] = Get-ContactText $Item ('Email{0}DisplayName' -f $i)
+    }
+    foreach ($column in $script:ContactColumns.Keys) { $row[$column] = Get-ContactText $Item $script:ContactColumns[$column] }
+    $row['Members'] = if ($class -eq 69) { Get-GroupMembers -Ns $Ns -Group $Item } else { '' }
+    $row['Notes'] = Get-ContactText $Item 'Body'
+    return [pscustomobject]$row
+}
+
+function Export-ContactTable {
+    # Writes the contacts of the plan to a CSV file, replacing the one of an earlier run. Returns
+    # $true if every contact is in it. The list separator is that of Windows, as Excel expects.
+    param($Ns, $Folders, [string]$Path)
+    $script:ContactStats = @{ Smtp = @{}; Unresolved = 0; Unread = 0 }
+    $file = Split-Path $Path -Leaf
+    $total = 0; foreach ($f in $Folders) { $total += $f.Items.Count }
+    Write-Log ('{0}: reading {1} contact(s) ...' -f $file, $total) 'STEP'
+    $rows = New-Object System.Collections.Generic.List[object]
+    $failed = 0; $n = 0
+    foreach ($f in $Folders) {
+        $mine = New-Object System.Collections.Generic.List[object]
+        foreach ($it in $f.Items) {
+            $n++
+            Write-Progress -Activity 'Writing the contacts table' -Status ('{0} of {1}' -f $n, $total) -PercentComplete ([int](100 * $n / $total))
+            $item = $null
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                $item = Invoke-OutlookCall -Watch $watch -Call { $Ns.GetItemFromID($it.Id, $script:SourceStoreId) }
+                $mine.Add((Invoke-OutlookCall -Watch $watch -Call { ConvertTo-ContactRow -Ns $Ns -Item $item -FolderPath $f.Path }))
+            } catch {
+                $message = (Get-InnerException $_).Message
+                if ($message -like 'Outlook denied access*') { throw }
+                $failed++
+                Write-Log ('{0}: a contact in {1} could not be read: {2}' -f $file, $f.Path, $message) 'WARN'
+            } finally { Clear-ComObject $item }
+        }
+        foreach ($r in @($mine | Sort-Object -Property 'Display Name')) { $rows.Add($r) }
+    }
+    Write-Progress -Activity 'Writing the contacts table' -Completed
+    if ($rows.Count -eq 0) { throw 'no contact could be read' }
+    # Written to a temporary file first: an earlier table stays as it is if this fails.
+    $temp = $Path + '.tmp'
+    $enc = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+    try {
+        $rows | Export-Csv -LiteralPath $temp -Encoding $enc -UseCulture @script:CsvArgs
+        try { Move-Item -LiteralPath $temp -Destination $Path -Force }
+        catch { throw ('the file could not be replaced; close it if it is open in Excel ({0})' -f $_.Exception.Message) }
+    } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
+    if ($script:ContactStats.Unresolved) { Write-Log ('{0}: {1} internal Exchange address(es) have no SMTP address in the address book any more and are kept as they are (/o=...).' -f $file, $script:ContactStats.Unresolved) 'WARN' }
+    if ($script:ContactStats.Unread) { Write-Log ('{0}: {1} field(s) could not be read and are empty in the table.' -f $file, $script:ContactStats.Unread) 'WARN' }
+    Write-Log ('{0}: {1} of {2} contact(s) written.' -f $file, $rows.Count, $total) $(if ($failed) { 'WARN' } else { 'OK' })
+    return ($failed -eq 0)
+}
+
+# ---------------------------------------------------------------------------
 # MAPI copy
 # ---------------------------------------------------------------------------
 function Reset-Mapi {
@@ -1181,6 +1383,7 @@ try {
             $n = (Select-TargetItems -Items $f.Items -Set $allYears).Count
             if ($n -gt 0) { Write-Log ('Included: {0} ({1} item(s), {2})' -f $f.Path, $n, $(if ($script:ItemTypeNames.ContainsKey($f.Type)) { $script:ItemTypeNames[$f.Type] } else { $f.Type })) 'INFO' }
         }
+        if ($Contacts -and $plan.Scanned -gt 0) { Write-Log ('The contacts would also be written to {0}_Contacts.csv.' -f $FilePrefix) 'INFO' }
         Write-Log 'Plan only: nothing was copied.' 'OK'
         return
     }
@@ -1228,11 +1431,21 @@ try {
         Write-Log ('{0}: done in {1:hh\:mm\:ss}; {2} folder(s) complete, {3} incomplete. File size {4}.' -f $s.File, $targetWatch.Elapsed, ($checks.Count - $bad), $bad, (Format-Size (Get-Item -LiteralPath $pst.Path).Length)) $(if ($bad) { 'WARN' } else { 'OK' })
     }
     Write-Progress -Activity 'Copying' -Completed
+    if ($Contacts -and $counter.Total -gt 0) {
+        $csvPath = Join-Path $OutDir ('{0}_Contacts.csv' -f $FilePrefix)
+        try { $csvOk = Export-ContactTable -Ns $ns -Folders $plan.Folders -Path $csvPath }
+        catch {
+            $csvOk = $false
+            Write-Log ('{0}: not written: {1}' -f (Split-Path $csvPath -Leaf), (Get-InnerException $_).Message) 'WARN'
+            Write-Log ($_ | Out-String) 'WARN' -FileOnly
+        }
+        if (-not $csvOk) { $exitCode = 2 }
+    }
     if (-not $allOk) {
         Write-Log 'Some folders are incomplete. Run the same command again: only missing items are copied.' 'WARN'
         $exitCode = 2
     } else {
-        Write-Log ('All requested years are complete ({0} item(s) copied in this run).' -f $counter.Copied) 'OK'
+        Write-Log ('{0} complete ({1} item(s) copied in this run).' -f $(if ($Contacts) { 'The contacts PST is' } else { 'All requested years are' }), $counter.Copied) 'OK'
     }
 } catch {
     $ex = Get-InnerException $_

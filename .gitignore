@@ -8,6 +8,7 @@ ArchiveInventory_*/
 logs/
 *.log
 *.check.csv
+*_Contacts.csv
 *.nokey.txt
 checks.txt
 
