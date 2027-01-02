@@ -180,8 +180,8 @@ The same method works for the primary mailbox, but not in Cached Exchange Mode: 
 shows only the cached part of the mailbox (for example the last year), and the export stops with
 a message. Create a second Outlook profile without Cached Exchange Mode (Control Panel > Mail >
 Show Profiles > Add), pass it with `-OutlookProfile` and use `-FilePrefix` so the files are not
-mixed with those of the archive. Close Outlook first: the script then starts it in the background
-with that profile and closes it at the end. (Outlook runs only once, so it cannot use another
+mixed with those of the archive. Close Outlook first: the script then starts it minimized with
+that profile and closes it at the end, unless you have opened its window. (Outlook runs only once, so it cannot use another
 profile while it is open with your normal one. If it is open, the script uses the open profile and
 stops if the mailbox is cached there.)
 

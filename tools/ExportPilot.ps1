@@ -430,7 +430,7 @@ try {
     $app = Invoke-OutlookCall -Watch $watch -Call { New-Object -ComObject Outlook.Application }
     $ns = Invoke-OutlookCall -Watch $watch -Call { $app.GetNamespace('MAPI') }
     Invoke-OutlookCall -Watch $watch -Call {
-        try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { if (Test-OutlookBusy $_) { throw } }
+        try { Clear-ComObject ($ns.GetDefaultFolder(6)) } catch { if (Test-OutlookBusy $_) { throw } }
     }
     $profileName = [string](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $ns 'CurrentProfileName' })
     Invoke-OutlookCall -Watch $watch -Call { Clear-ComObject (Get-OutlookProperty $ns 'Stores') }   # the mailbox list is ready, too

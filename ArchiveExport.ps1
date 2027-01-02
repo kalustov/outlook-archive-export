@@ -72,8 +72,8 @@
 
 .PARAMETER OutlookProfile
     Outlook profile to use, e.g. a profile without Cached Exchange Mode for the primary mailbox.
-    If Outlook is not running, the script starts it in the background with this profile and closes
-    it again at the end. If Outlook is already running with another profile, that profile is used
+    If Outlook is not running, the script starts it minimized with this profile and closes it
+    again at the end, unless its window was opened in the meantime. If Outlook is already running with another profile, that profile is used
     and a warning is shown: Outlook runs only once and cannot switch profiles. Any profile that
     shows the archive will do for an online archive. Default: OutlookProfile in the settings
     file, otherwise the running or default profile.
@@ -562,6 +562,27 @@ function Invoke-OutlookCall {
     }
 }
 
+function Get-OutlookPath {
+    # Full path of classic OUTLOOK.EXE, or '' if it is not registered.
+    foreach ($root in @('HKCU:', 'HKLM:')) {
+        $key = Join-Path $root 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE'
+        try { $exe = ([string](Get-Item -LiteralPath $key -ErrorAction Stop).GetValue('')).Trim('"') } catch { $exe = '' }
+        if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
+    }
+    return ''
+}
+
+function Start-OutlookProfile {
+    # Starts Outlook minimized with a profile and waits for its window. NameSpace.Logon is not enough:
+    # it is ignored if Outlook, once started, has already opened the default profile.
+    param([string]$Path, [string]$ProfileName, [System.Diagnostics.Stopwatch]$Watch, [int]$LimitSeconds = 120)
+    Start-Process -FilePath $Path -ArgumentList ('/profile "{0}"' -f $ProfileName) -WindowStyle Minimized
+    while ($Watch.Elapsed.TotalSeconds -lt $LimitSeconds) {
+        Start-Sleep -Seconds 2
+        if (@(Get-Process -Name 'OUTLOOK' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }).Count) { return }
+    }
+}
+
 function Connect-Outlook {
     # Connects to Outlook. If Outlook is not running, it is started in the background with -OutlookProfile
     # (or the default profile). If it is already running, its profile is used, even if -OutlookProfile
@@ -577,9 +598,11 @@ function Connect-Outlook {
         }
     }
     if (-not $running) {
-        Write-Log ('Outlook is not running; starting it in the background with {0} (this can take a minute) ...' -f $(if ($ProfileName) { 'profile "{0}"' -f $ProfileName } else { 'the default profile' })) 'INFO'
+        Write-Log ('Outlook is not running; starting it in the background or minimized with {0} (this can take a minute) ...' -f $(if ($ProfileName) { 'profile "{0}"' -f $ProfileName } else { 'the default profile' })) 'INFO'
     }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $exe = if ($ProfileName -and -not $running) { Get-OutlookPath } else { '' }
+    if ($exe) { Start-OutlookProfile -Path $exe -ProfileName $ProfileName -Watch $watch }
     try { $app = Invoke-OutlookCall -Watch $watch -Call { New-Object -ComObject Outlook.Application } }
     catch {
         if ($_.Exception.Message -match '80080005') { throw 'Outlook could not be reached (0x80080005): start PowerShell normally, not as Administrator.' }
@@ -587,20 +610,27 @@ function Connect-Outlook {
         throw
     }
     $ns = Invoke-OutlookCall -Watch $watch -Call { $app.GetNamespace('MAPI') }
-    if ($ProfileName -and -not $running) {
+    if ($ProfileName -and -not $running -and -not $exe) {
         Invoke-OutlookCall -Watch $watch -Call { $ns.Logon($ProfileName, [Type]::Missing, $false, $true) }
     } else {
+        # Opens the default profile if none is open yet. Logon without a profile name can ask for one.
         Invoke-OutlookCall -Watch $watch -Call {
-            try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { if (Test-OutlookBusy $_) { throw } }
+            try { Clear-ComObject ($ns.GetDefaultFolder(6)) } catch { if (Test-OutlookBusy $_) { throw } }
         }
     }
     $current = [string](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $ns 'CurrentProfileName' })
     Invoke-OutlookCall -Watch $watch -Call { Clear-ComObject (Get-OutlookProperty $ns 'Stores') }   # the mailbox list is ready, too
+    if ($exe) {
+        # Keep the window minimized; Disconnect-Outlook closes Outlook only if it still is.
+        $explorers = $null; $window = $null
+        try { $explorers = $app.Explorers; $window = $explorers.Item(1); $window.WindowState = 1 } catch { }
+        finally { Clear-ComObject $window; Clear-ComObject $explorers }
+    }
     if ($ProfileName -and $current -ne $ProfileName) {
         Write-Log ('Outlook is running with profile "{0}", not "{1}"; profile "{0}" is used. This does not matter for an online archive.' -f $current, $ProfileName) 'WARN'
     }
     Write-Log ('Outlook {0}, profile "{1}"{2}.' -f $app.Version, $current, $(if ($running) { '' } else { ', started by this script' })) 'OK'
-    return @{ App = $app; Ns = $ns; Started = (-not $running); Profile = $current }
+    return @{ App = $app; Ns = $ns; Started = (-not $running); Profile = $current; Window = [bool]$exe }
 }
 
 function Get-ProfileHint {
@@ -612,14 +642,24 @@ function Get-ProfileHint {
     return $text
 }
 
+function Test-OutlookUnused {
+    # True if no Outlook window was opened or restored since this script started Outlook.
+    param($Ol)
+    if ([int](Get-OutlookProperty (Get-OutlookProperty $Ol.App 'Inspectors') 'Count') -gt 0) { return $false }
+    $explorers = Get-OutlookProperty $Ol.App 'Explorers'
+    $count = [int](Get-OutlookProperty $explorers 'Count')
+    if ($count -eq 0) { return $true }
+    return ($Ol.Window -and $count -eq 1 -and [int](Get-OutlookProperty ($explorers.Item(1)) 'WindowState') -eq 1)   # 1 = minimized
+}
+
 function Disconnect-Outlook {
     # Releases Outlook. Outlook started by this script is closed again unless a window of it was opened
-    # in the meantime, so a later normal start of Outlook uses the default profile.
+    # or restored in the meantime, so a later normal start of Outlook uses the default profile.
     param($Ol)
     if ($null -eq $Ol) { return }
     if ($Ol.Started) {
         try {
-            if ([int]$Ol.App.Explorers.Count -eq 0 -and [int]$Ol.App.Inspectors.Count -eq 0) {
+            if (Test-OutlookUnused $Ol) {
                 $Ol.App.Quit()
                 Write-Log 'Outlook, started by this script, was closed.' 'INFO'
             }
@@ -661,6 +701,18 @@ function Get-StoreType {
     param($Store)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try { return [int](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $Store 'ExchangeStoreType' }) } catch { return -1 }
+}
+
+function Get-ArchiveEndNote {
+    # Note for a target whose last year the archive may not hold completely yet; $null if the archive
+    # already holds later mail. The newest mail does not prove that the rest was moved.
+    param([datetime]$Latest, [int]$MaxYear)
+    if ($MaxYear -lt $Latest.Year) { return $null }
+    $day = $Latest.ToString('yyyy-MM-dd', $script:Inv)
+    if ($MaxYear -eq $Latest.Year -and $Latest.Month -eq 12 -and $Latest.Day -eq 31) {
+        return @{ Level = 'INFO'; Text = ('the newest mail in the archive is from {0}, so {1} is probably complete or nearly so. Run the same command once more when the archive also holds mail of {2}; only missing items are copied.' -f $day, $MaxYear, ($MaxYear + 1)) }
+    }
+    return @{ Level = 'WARN'; Text = ('the newest mail in the archive is from {0}; later mail up to the end of {1} may still be in the mailbox. Run the same command later to add the new items (only missing items are copied).' -f $day, $MaxYear) }
 }
 
 function Test-StoreOnline {
@@ -1113,9 +1165,8 @@ try {
     } elseif ($null -ne $plan.LatestMail) {
         $latest = $plan.LatestMail
         foreach ($t in $targets) {
-            if ($t.MaxYear -ge $latest.Year) {
-                Write-Log ('{0}_{1}.pst: the archive holds mail only up to {2}; the rest of {3} is still in the mailbox. Run the same command later to add the new items (only missing items are copied).' -f $FilePrefix, $t.Label, $latest.ToString('yyyy-MM-dd', $script:Inv), $latest.Year) 'WARN'
-            }
+            $note = Get-ArchiveEndNote -Latest $latest -MaxYear $t.MaxYear
+            if ($note) { Write-Log ('{0}_{1}.pst: {2}' -f $FilePrefix, $t.Label, $note.Text) $note.Level }
         }
     }
     $needed = [long](($summary | Measure-Object Bytes -Sum).Sum)

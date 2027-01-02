@@ -14,6 +14,11 @@
   stopping: an online archive is the same in every profile.
 - ArchiveExport.ps1 still stops if the mailbox is in Cached Exchange Mode, and now also if Outlook
   does not say whether the primary mailbox is cached. ArchiveInventory.ps1 warns in both cases.
+- Fix: with `-OutlookProfile`, Outlook could still open the default profile. The scripts now start
+  Outlook with the `/profile` switch, minimized, and close it at the end unless its window was
+  opened. Without a profile they no longer call `Logon`, which could ask for a profile.
+- ArchiveExport.ps1 no longer claims that the rest of a year is still in the mailbox when the
+  archive already holds mail of 31 December; the note says what is known.
 - If the store is not found, the message names the profile in use, the other profiles and, in
   ArchiveExport.ps1, the stores of the profile.
 
