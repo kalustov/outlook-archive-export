@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.3 - 2027-01-02
 
 ### ArchiveExport.ps1 1.2.3, ArchiveInventory.ps1 0.2.1, ExportPilot.ps1 0.1.4
 
