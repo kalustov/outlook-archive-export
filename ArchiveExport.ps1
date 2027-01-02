@@ -111,7 +111,7 @@
     The primary mailbox, from an Outlook profile without Cached Exchange Mode: Mailbox_2024.pst ...
 
 .NOTES
-    Version 1.2.2. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 1.2.3. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit). If Outlook is not running, it is started in the background. The
     script keeps Windows from sleeping, but not from closing the lid; if it is interrupted, run the
     same command again.
@@ -149,7 +149,7 @@ Set-StrictMode -Version Latest
 $script:Bound = @($PSBoundParameters.Keys)
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '1.2.2'
+$script:Version = '1.2.3'
 # -NoTypeInformation is needed in Windows PowerShell 5.1 and obsolete in PowerShell 7
 $script:CsvArgs = @{}
 if ($PSVersionTable.PSVersion.Major -lt 6) { $script:CsvArgs['NoTypeInformation'] = $true }
@@ -526,6 +526,41 @@ function Get-OutlookProfiles {
     return @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
 }
 
+function Test-OutlookBusy {
+    # True if Outlook rejected the call because it is starting or busy: RPC_E_CALL_REJECTED (0x80010001)
+    # or RPC_E_SERVERCALL_RETRYLATER (0x8001010A). The same call can succeed a little later.
+    param($ErrorRecord)
+    for ($ex = $ErrorRecord.Exception; $null -ne $ex; $ex = $ex.InnerException) {
+        if (@(-2147418111, -2147417846) -contains $ex.HResult -or $ex.Message -match '80010001|8001010A') { return $true }
+    }
+    return $false
+}
+
+function Get-OutlookProperty {
+    # Reads a property of an Outlook object. PowerShell turns an error in $object.Property into $null,
+    # so a rejected call would go unnoticed; InvokeMember passes the error on.
+    param($Object, [string]$Name)
+    return , $Object.GetType().InvokeMember($Name, [System.Reflection.BindingFlags]::GetProperty, $null, $Object, $null)
+}
+
+function Invoke-OutlookCall {
+    # Runs a call to Outlook and repeats it while Outlook rejects it as busy, until $Watch reaches the
+    # limit. Other errors are passed on at once. A call that hangs is not interrupted.
+    param([scriptblock]$Call, [System.Diagnostics.Stopwatch]$Watch, [int]$LimitSeconds = 180, [int]$PauseSeconds = 3)
+    $told = $false
+    while ($true) {
+        try { return (& $Call) }
+        catch {
+            if (-not (Test-OutlookBusy $_)) { throw }
+            if ($Watch.Elapsed.TotalSeconds -ge $LimitSeconds) {
+                throw ('Outlook did not accept the connection within {0} seconds (0x80010001): it is still starting, busy or waiting for an answer in a window. Open Outlook, wait until it has loaded, close its message windows and run the same command again.' -f $LimitSeconds)
+            }
+            if (-not $told) { Write-Log ('Outlook is starting or busy; trying again for up to {0} seconds. If Outlook shows a window with a question, answer it.' -f $LimitSeconds) 'INFO'; $told = $true }
+            Start-Sleep -Seconds $PauseSeconds
+        }
+    }
+}
+
 function Connect-Outlook {
     # Connects to Outlook. If Outlook is not running, it is started in the background with -OutlookProfile
     # (or the default profile). If it is already running, its profile is used; with -OutlookProfile
@@ -539,20 +574,26 @@ function Connect-Outlook {
             throw ("Outlook profile '{0}' does not exist. Profiles: {1}" -f $ProfileName, ($profiles -join ', '))
         }
     }
-    try { $app = New-Object -ComObject Outlook.Application }
+    if (-not $running) {
+        Write-Log ('Outlook is not running; starting it in the background with {0} (this can take a minute) ...' -f $(if ($ProfileName) { 'profile "{0}"' -f $ProfileName } else { 'the default profile' })) 'INFO'
+    }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $app = Invoke-OutlookCall -Watch $watch -Call { New-Object -ComObject Outlook.Application } }
     catch {
         if ($_.Exception.Message -match '80080005') { throw 'Outlook could not be reached (0x80080005): start PowerShell normally, not as Administrator.' }
         if ($_.Exception.Message -match '80040154') { throw 'Outlook COM is not available (0x80040154): classic Outlook is needed.' }
         throw
     }
-    $ns = $app.GetNamespace('MAPI')
+    $ns = Invoke-OutlookCall -Watch $watch -Call { $app.GetNamespace('MAPI') }
     if ($ProfileName -and -not $running) {
-        Write-Log ('Outlook is not running; starting it in the background with profile "{0}" (this can take a minute) ...' -f $ProfileName) 'INFO'
-        $ns.Logon($ProfileName, [Type]::Missing, $false, $true)
+        Invoke-OutlookCall -Watch $watch -Call { $ns.Logon($ProfileName, [Type]::Missing, $false, $true) }
     } else {
-        try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
+        Invoke-OutlookCall -Watch $watch -Call {
+            try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { if (Test-OutlookBusy $_) { throw } }
+        }
     }
-    $current = [string]$ns.CurrentProfileName
+    $current = [string](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $ns 'CurrentProfileName' })
+    Invoke-OutlookCall -Watch $watch -Call { Clear-ComObject (Get-OutlookProperty $ns 'Stores') }   # the mailbox list is ready, too
     if ($ProfileName -and $current -ne $ProfileName) {
         Clear-ComObject $ns; Clear-ComObject $app
         throw ('Outlook is running with profile "{0}", not "{1}". Close Outlook (the script then starts it with "{1}") or start it with that profile: outlook.exe /profile "{1}"' -f $current, $ProfileName)

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### ArchiveExport.ps1 1.2.3, ArchiveInventory.ps1 0.2.1, ExportPilot.ps1 0.1.4
+
+- Fix: the scripts stopped at "Connecting to Outlook" with "Call was rejected by callee"
+  (0x80010001) when Outlook was still starting or busy. They now try again for up to 3 minutes
+  and then stop with an explanation.
+- ArchiveExport.ps1 and ArchiveInventory.ps1 also say that they start Outlook in the background
+  when no profile is given.
+
+### Documentation
+
 - README: section on viewing the PST files without Outlook (STViewer).
 
 ## 1.2.2 - 2026-12-16

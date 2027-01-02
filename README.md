@@ -267,7 +267,7 @@ STViewer is a separate project and is not connected with these scripts.
 
 | Problem | What to do |
 |---|---|
-| The first run fails when Outlook is not open | The scripts start Outlook in the background, but this sometimes fails the first time. Open Outlook, wait until it has loaded, and run the same command again. |
+| "Call was rejected by callee (0x80010001)" or "Outlook did not accept the connection" | Outlook is still starting, busy, or waiting for an answer in a window. The scripts try again for up to 3 minutes (versions before 1.2.3 stopped at once). If it still fails, open Outlook, wait until it has loaded, close its message windows, and run the same command again. |
 | "cannot be loaded" or "is not digitally signed" | Run the two commands in step 3 of [Quick start](#quick-start). If it still fails, `Get-ExecutionPolicy -List` shows whether your organization sets the policy (`MachinePolicy` or `UserPolicy`); you cannot override that yourself. |
 | "Outlook could not be reached (0x80080005)" | PowerShell is running as Administrator. Open it normally. |
 | "classic Outlook is needed" | Only New Outlook is installed, or classic Outlook is not set up. |

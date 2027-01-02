@@ -37,7 +37,7 @@
     .\ExportPilot.ps1 -StoreName 'Online Archive - name@example.org'
 
 .NOTES
-    Version 0.1.3. Run in a normal PowerShell window (not as Administrator) with the same bitness
+    Version 0.1.4. Run in a normal PowerShell window (not as Administrator) with the same bitness
     as Office (normally 64-bit), while classic Outlook is open.
 
     Requirements:
@@ -63,7 +63,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Version = '0.1.3'
+$script:Version = '0.1.4'
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $script:Lines = New-Object System.Collections.Generic.List[string]
@@ -258,6 +258,41 @@ function Clear-ComObject {
     }
 }
 
+function Test-OutlookBusy {
+    # True if Outlook rejected the call because it is starting or busy: RPC_E_CALL_REJECTED (0x80010001)
+    # or RPC_E_SERVERCALL_RETRYLATER (0x8001010A). The same call can succeed a little later.
+    param($ErrorRecord)
+    for ($ex = $ErrorRecord.Exception; $null -ne $ex; $ex = $ex.InnerException) {
+        if (@(-2147418111, -2147417846) -contains $ex.HResult -or $ex.Message -match '80010001|8001010A') { return $true }
+    }
+    return $false
+}
+
+function Get-OutlookProperty {
+    # Reads a property of an Outlook object. PowerShell turns an error in $object.Property into $null,
+    # so a rejected call would go unnoticed; InvokeMember passes the error on.
+    param($Object, [string]$Name)
+    return , $Object.GetType().InvokeMember($Name, [System.Reflection.BindingFlags]::GetProperty, $null, $Object, $null)
+}
+
+function Invoke-OutlookCall {
+    # Runs a call to Outlook and repeats it while Outlook rejects it as busy, until $Watch reaches the
+    # limit. Other errors are passed on at once. A call that hangs is not interrupted.
+    param([scriptblock]$Call, [System.Diagnostics.Stopwatch]$Watch, [int]$LimitSeconds = 180, [int]$PauseSeconds = 3)
+    $told = $false
+    while ($true) {
+        try { return (& $Call) }
+        catch {
+            if (-not (Test-OutlookBusy $_)) { throw }
+            if ($Watch.Elapsed.TotalSeconds -ge $LimitSeconds) {
+                throw ('Outlook did not accept the connection within {0} seconds (0x80010001): it is still starting, busy or waiting for an answer in a window. Open Outlook, wait until it has loaded, close its message windows and run the same command again.' -f $LimitSeconds)
+            }
+            if (-not $told) { Write-Line ('Outlook is starting or busy; trying again for up to {0} seconds. If Outlook shows a window with a question, answer it.' -f $LimitSeconds) 'INFO'; $told = $true }
+            Start-Sleep -Seconds $PauseSeconds
+        }
+    }
+}
+
 function ConvertFrom-Hex {
     param([string]$Hex)
     $bytes = New-Object byte[] ($Hex.Length / 2)
@@ -391,10 +426,14 @@ try {
 
     # ---- Outlook: source store, folders and EntryIDs ----
     Write-Line 'Connecting to Outlook ...' 'STEP'
-    $app = New-Object -ComObject Outlook.Application
-    $ns = $app.GetNamespace('MAPI')
-    try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { }
-    $profileName = [string]$ns.CurrentProfileName
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $app = Invoke-OutlookCall -Watch $watch -Call { New-Object -ComObject Outlook.Application }
+    $ns = Invoke-OutlookCall -Watch $watch -Call { $app.GetNamespace('MAPI') }
+    Invoke-OutlookCall -Watch $watch -Call {
+        try { $ns.Logon([Type]::Missing, [Type]::Missing, $false, $false) } catch { if (Test-OutlookBusy $_) { throw } }
+    }
+    $profileName = [string](Invoke-OutlookCall -Watch $watch -Call { Get-OutlookProperty $ns 'CurrentProfileName' })
+    Invoke-OutlookCall -Watch $watch -Call { Clear-ComObject (Get-OutlookProperty $ns 'Stores') }   # the mailbox list is ready, too
     Write-Line ('Outlook {0}, profile "{1}".' -f $app.Version, $profileName) 'OK'
 
     $src = $null
